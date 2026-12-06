@@ -29,12 +29,46 @@ def is_unitree_remote(p):
     return str(p.get('Name', p.get('Alias', ''))).lower().startswith('unitree-')
 
 
+def _bluez_id(value):
+    try:
+        return int(str(value), 0)
+    except (TypeError, ValueError):
+        return None
+
+
+def is_playstation_remote(p):
+    names = ' '.join(str(p.get(key, '')) for key in ('Name', 'Alias')).lower()
+    if any(token in names for token in ('dualsense', 'dualshock', 'playstation', 'wireless controller')):
+        return True
+    return (_bluez_id(p.get('Vendor')) == 0x054C and
+            _bluez_id(p.get('Product')) in (0x0CE6, 0x0DF2, 0x05C4, 0x09CC, 0x0BA0))
+
+
+def controller_name(p, address):
+    name = str(p.get('Name', p.get('Alias', address)))
+    if is_playstation_remote(p):
+        product = _bluez_id(p.get('Product'))
+        if product in (0x0CE6,):
+            return 'PlayStation DualSense'
+        if product == 0x0DF2:
+            return 'PlayStation DualSense Edge'
+        if product in (0x05C4, 0x09CC, 0x0BA0):
+            return 'PlayStation DualShock 4'
+        lowered = name.lower()
+        if 'dualsense' in lowered:
+            return 'PlayStation DualSense'
+        if 'dualshock' in lowered:
+            return 'PlayStation DualShock 4'
+    return name
+
+
 def candidate(p):
     name = str(p.get('Name', '')).lower()
     cls = int(p.get('Class', 0))
     return (is_unitree_remote(p) or str(p.get('Icon', '')) == 'input-gaming' or
             int(p.get('Appearance', 0)) in (0x3c3, 0x3c4) or
             (cls & 0x1f00 == 0x500 and (cls & 0x3c) in (4, 8)) or
+            is_playstation_remote(p) or
             any(s in name for s in ('xbox', 'gamepad', 'controller', 'joy-con', '8bitdo')))
 
 
@@ -125,7 +159,7 @@ class Bluetooth:
                     continue
                 addr = str(p['Address'])
                 paths[addr] = str(path)
-                devices.append(dict(address=addr, name=str(p.get('Name', p.get('Alias', addr))),
+                devices.append(dict(address=addr, name=controller_name(p, addr),
                     paired=bool(p.get('Paired')), connected=(bool(remote.get('connected')) if is_unitree_remote(p) and addr == remote.get('address') else bool(p.get('Connected')) and not is_unitree_remote(p)),
                     kind='unitree_ble' if is_unitree_remote(p) else 'gamepad',
                     connect_supported=True,

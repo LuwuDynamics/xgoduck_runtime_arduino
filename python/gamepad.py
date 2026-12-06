@@ -14,7 +14,8 @@ from duck_sound import KINDS
 
 SOUND_BINDINGS = {f'duck_{kind}': kind for kind in KINDS}
 DEFAULT_BINDINGS = dict(walk='start', hold='south', off='east', pick=None, roulade=None,
-                        sit=None, roller=None, left_kick=None, right_kick=None) | dict.fromkeys(SOUND_BINDINGS)
+                        sit=None, roller=None, left_kick=None, right_kick=None,
+                        head_left='left', head_right='right', head_center=None) | dict.fromkeys(SOUND_BINDINGS)
 BUTTON_NAMES = ('south', 'east', 'north', 'west', 'lb', 'rb', 'back', 'start', 'guide', 'ls', 'rs',
                 'lt', 'rt', 'f1', 'f3', 'up', 'down', 'left', 'right')
 
@@ -42,7 +43,22 @@ class GamepadControl:
         self.learning = None
         self.binding_message = ''
         try:
-            bindings = DEFAULT_BINDINGS | json.loads(self.bindings_path.read_text())
+            saved = json.loads(self.bindings_path.read_text())
+            bindings = DEFAULT_BINDINGS | saved
+            used = {value for value in saved.values() if value is not None}
+            for action, candidates in (('head_left', ('left', 'up', 'west', 'back', 'lt', 'rt')),
+                                       ('head_right', ('right', 'down', 'back', 'rb', 'lt', 'rt'))):
+                if action in saved:
+                    continue
+                current = bindings[action]
+                if current is None or current not in used:
+                    if current:
+                        used.add(current)
+                    continue
+                replacement = next((name for name in candidates if name not in used), None)
+                bindings[action] = replacement
+                if replacement:
+                    used.add(replacement)
             self.validate_bindings(bindings)
             self.bindings = bindings
         except FileNotFoundError:
@@ -212,6 +228,15 @@ class GamepadControl:
             case 'roller':
                 controller.set_roller_mode(not controller.roller_mode)
                 self.wait_for_neutral = True
+            case 'head_left' | 'head_right' | 'head_center':
+                if controller.roller_mode:
+                    raise ValueError('stand up before switching roller mode')
+                if (controller.mode not in ('policy', 'hold') or not controller.feedback
+                        or not controller.feedback.enabled):
+                    raise ValueError('stand up before switching to walk')
+                head = list(controller.head)
+                head[2] = {'head_left': .3, 'head_right': -.3, 'head_center': 0.}[action]
+                controller.command(head=head, source='gamepad')
 
     def _start_sound(self, kind):
         if self.play_sound is None:

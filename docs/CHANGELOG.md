@@ -1,5 +1,140 @@
 # XGO Duck AI 更新记录 / Changelog
 
+## 0.5.1
+
+### 简体中文
+
+#### 手柄与语音提示
+
+- 手柄页面新增三条中英文提示：摇杆有输入但小鸭不前进时，说明前方 ToF 近距障碍会拦截前进（后退与原地转向仍可用，放到空旷处即可）；PS5 DualSense / Edge 的 L2 / R2 可用于绑定，「向左转头 / 向右转头 / 头部回中」可绑定但需先进入行走模式（轮滑模式不支持转头），新增动作不会覆盖已有绑定；语音默认使用低延迟缓冲，测试前需接上 USB 麦克风与扬声器，可用 `tools/configure-ai.py --fast-audio` 重新应用。
+- 以上仅为界面提示，不改变控制逻辑或默认绑定。
+
+#### 文件
+
+- `assets/gamepad.html`、`assets/gamepad-i18n.js`、`docs/CHANGELOG.md`。
+
+### English
+
+#### Gamepad and voice hints
+
+- The gamepad page now shows three bilingual hints: when a stick is active but Duck will not walk forward, the front ToF sensor is blocking travel for a nearby obstacle (reverse and turn still work — move to open ground); on PS5 DualSense / Edge, L2 / R2 are bindable and Turn head left / right / centre can be bound but requires Walk mode (roller mode disables head turning) and does not overwrite existing bindings; voice uses low-latency buffers by default, so connect a USB microphone and speaker before testing and run `tools/configure-ai.py --fast-audio` on the board to reapply the defaults.
+- These are UI hints only; control logic and default bindings are unchanged.
+
+## 0.5.0
+
+### 简体中文
+
+#### 语音响应延迟
+
+- 将原先固定写死的 TTS 网络预缓冲 `1000 ms`、麦克风输入延迟 `320 ms`、扬声器输出延迟 `500 ms` 改为可配置项，默认分别为 `300 ms / 160 ms / 250 ms`。按 60 ms Opus 帧计算，预缓冲从 17 帧降到 5 帧，端到端回复体感预计缩短约 0.8–1.2 秒。
+- 新增 `tools/configure-ai.py --fast-audio`，一键写入上述低延迟默认值；也可单独用 `--tts-prebuffer-ms`、`--audio-input-latency-ms`、`--audio-output-latency-ms` 调整。参数范围分别为 60–1500 ms 与 60–600 ms，超出范围会被拒绝。
+- `/api/voice/status` 新增 `tts_prebuffer_ms`、`audio_input_latency_ms`、`audio_output_latency_ms`，便于确认配置已生效。AEC 参考延迟 `aec_ref_delay_ms=500` 保持不变。
+
+#### 文件
+
+- `python/voice_config.py`、`python/voice_process.py`、`tools/configure-ai.py`。
+
+### English
+
+#### Voice response latency
+
+- Replaced hard-coded TTS network prebuffer (`1000 ms`), microphone input latency (`320 ms`) and speaker output latency (`500 ms`) with configuration fields, defaulting to `300 ms / 160 ms / 250 ms`. With 60 ms Opus frames, the prebuffer drops from 17 frames to 5, cutting perceived reply latency by roughly 0.8–1.2 seconds.
+- Added `tools/configure-ai.py --fast-audio` to apply the low-latency defaults, plus individual `--tts-prebuffer-ms`, `--audio-input-latency-ms` and `--audio-output-latency-ms` overrides. Valid ranges are 60–1500 ms and 60–600 ms respectively.
+- `/api/voice/status` now reports `tts_prebuffer_ms`, `audio_input_latency_ms` and `audio_output_latency_ms`. The AEC reference delay (`aec_ref_delay_ms=500`) is unchanged.
+
+## 0.4.5
+
+### 简体中文
+
+- 修复 0.4.4 的默认值冲突：如果用户已把十字键左/右绑定给踢球等动作，加载旧 `gamepad-bindings.json` 时会因为头部新动作与已有绑定重复而校验失败，进而回退整套默认映射。现在旧绑定文件缺少头部动作时会自动为其挑选空闲按键（优先左右方向键，其次上/下/返回/L2/R2），不覆盖用户已有绑定。
+
+### English
+
+- Fixed a default-binding conflict introduced in 0.4.4: when D-pad left/right were already assigned to kicks, loading an older `gamepad-bindings.json` failed validation because the new head actions duplicated those buttons and fell back to all defaults. Legacy binding files now get free buttons for the new head actions (preferring D-pad left/right, then up/down/back/L2/R2) without overwriting existing assignments.
+
+## 0.4.4
+
+### 简体中文
+
+#### 手柄
+
+- 新增「向左转头」「向右转头」「头部回中」三个可绑定动作，默认分别为十字键左、十字键右、未绑定。需要普通行走模式，轮滑模式下会提示退出；左转 / 右转 / 回中分别写入头颈偏航目标 `+0.3 / -0.3 / 0`。
+- 修复 PS5 DualSense L2/R2 无法参与按键绑定的问题。hidraw 解析器现在除数字位外，也读取 10 字节 `0x01` 与 78 字节 `0x31` 报告中的 L2/R2 模拟值；超过 32/255 即视为按下，仍能保留短按计数。evdev 路径原有的 ABS_Z/ABS_RZ 回退不变。
+- 手柄网页的绑定列表增加上述三个头部动作及中英文标签；已有 `gamepad-bindings.json` 会自动合并新动作，不覆盖用户已有绑定。
+
+#### 文件
+
+- `python/gamepad.py`：新增头部动作绑定与执行分支。
+- `assets/gamepad.js`、`assets/gamepad-i18n.js`：新增动作标签。
+- `tools/gamepad/dualsense_hidraw.py`：L2/R2 模拟值回退解析。
+- `tools/test-gamepad.py`、`docs/gamepad.md`：补充测试与说明。
+
+### English
+
+#### Gamepad
+
+- Added bindable **Turn head left**, **Turn head right** and **Centre head** actions, defaulting to D-pad left, D-pad right and unassigned. They require Walk mode and are rejected in Roller mode; the three presets write head-yaw targets `+0.3 / -0.3 / 0`.
+- Fixed PS5 DualSense L2/R2 not being bindable. The hidraw parser now reads the L2/R2 analog bytes in both the 10-byte `0x01` and 78-byte `0x31` reports in addition to the digital bits; values above 32/255 count as pressed while short-press counters remain intact. The existing evdev ABS_Z/ABS_RZ fallback is unchanged.
+- The gamepad page now renders the three new head actions with English and Chinese labels. Existing `gamepad-bindings.json` files are merged with the new actions without overwriting user bindings.
+
+## 0.4.3
+
+### 简体中文
+
+- 修复手柄服务启动瞬间 evdev 已就绪而 hidraw 尚未收到报告时，输入源被锁定在 evdev、导致 DualSense 右摇杆仍显示 -1 的问题。现在只要 hidraw 报告可用，就会自动切换到原始 Sony 报告解析；仅当用户手动选择其他设备时才保持 evdev。
+
+### English
+
+- Fixed an input-source lock-in where evdev became selected before hidraw reports were available, leaving the DualSense right stick at -1. The service now switches to raw Sony report parsing as soon as hidraw data arrives, unless the user explicitly selected another device.
+
+## 0.4.2
+
+### 简体中文
+
+- 修复 hidraw 读取线程在设备瞬时消失时可能抛出 `os.read(None, ...)` 并退出的问题。现在设备不可用时安全回退到 evdev 输入，输入设备出现后自动恢复 hidraw 解析。
+
+### English
+
+- Fixed a race where the hidraw reader could call `os.read(None, ...)` and stop when the controller briefly disappeared. It now falls back safely to evdev and resumes raw DualSense parsing when the device returns.
+
+## 0.4.1
+
+### 简体中文
+
+#### 手柄
+
+- 修复部分 UNO Q 内核未编译 `CONFIG_HID_PLAYSTATION` 时，DualSense 被 `hid-generic` 接管并错误解析右摇杆的问题。右摇杆不再固定报 -1，启用手柄控制前不需要再手动回中。
+- 手柄服务在检测到 Sony DualSense / DualSense Edge 时，直接读取 hidraw 上的 Sony 蓝牙输入报告并解析双摇杆、扳机、十字键与面键；其他手柄继续走原有 evdev 路径。报告 CRC 校验失败时忽略该帧。
+- 保留原有设备选择、按键绑定、短按计数与断开保护逻辑。Xbox、Switch Pro、Unitree BLE 行为不变。
+
+### English
+
+#### Gamepad
+
+- Fixed DualSense right stick being stuck at -1 on UNO Q kernels built without `CONFIG_HID_PLAYSTATION`, where `hid-generic` misparses the Sony report. The stick now centres normally and no longer blocks gamepad arming.
+- When a Sony DualSense / DualSense Edge is detected, the gamepad service reads the raw Sony Bluetooth report from hidraw and decodes both sticks, triggers, D-pad and face buttons. Other controllers keep using the existing evdev path. Reports with a failed CRC are ignored.
+- Device selection, button binding, short-press counters and disconnect protection are unchanged. Xbox, Switch Pro and Unitree BLE behaviour is unchanged.
+
+## 0.4.0
+
+### 简体中文
+
+#### 手柄
+
+- 新增 PS5 DualSense 与 DualSense Edge 手柄兼容。蓝牙扫描与配对可通过名称或 Sony VID `054C` / PID `0CE6`、`0DF2` 识别手柄；连接后输入设备显示为明确的 PlayStation 名称。
+- Linux 将 Cross/Circle/Square/Triangle 映射为 `BTN_SOUTH/BTN_EAST/BTN_WEST/BTN_NORTH`，因此默认「底部面键 = 默认姿势、右侧面键 = 舵机卸力」在 DualSense 上分别对应叉键与圆圈键，默认「行走 / 起身」对应 Options 键。
+- L2/R2 与十字键现在可绑定为 `lt`、`rt`、`up`、`down`、`left`、`right`。Create 对应 `back`，PS 键对应 `guide`。现有自定义绑定与 Xbox、Switch Pro、Unitree BLE 行为保持不变。
+- 手柄页新增 DualSense 配对提示，手柄文档补充 `hid-playstation` 驱动和按键位置说明。
+
+### English
+
+#### Gamepad
+
+- Added PS5 DualSense and DualSense Edge support. Bluetooth scan and pairing recognise the controllers by name or by Sony VID `054C` with PID `0CE6`/`0DF2`; connected input devices now show a clear PlayStation name.
+- Linux maps Cross/Circle/Square/Triangle to `BTN_SOUTH/BTN_EAST/BTN_WEST/BTN_NORTH`, so the existing default bottom-face/right-face bindings become Cross for default pose and Circle for torque off on DualSense. The default walk/get-up button is Options.
+- L2/R2 and the D-pad are now bindable as `lt`, `rt`, `up`, `down`, `left`, and `right`. Create maps to `back` and the PS button to `guide`. Existing custom bindings and Xbox, Switch Pro, and Unitree BLE behaviour are unchanged.
+- The gamepad page now includes DualSense pairing help, and the gamepad guide documents `hid-playstation` and the button positions.
+
 ## 0.3.9
 
 站立 IMU 标定的陀螺仪单轴零偏上限从 20 °/s 调整为 100 °/s，以支持静止读数偏高的板子。标定先检查采样波动，再检查零偏；检测到移动时会重新采样。

@@ -2,12 +2,12 @@
 
 Open **Settings → Gamepad** in Duck Cockpit. The panel follows the cockpit language. The standalone page at `http://<duck-host>:9527/gamepad.html` starts in Chinese for Chinese browser locales and in English otherwise, with a language button in the header.
 
-1. Put an Xbox Bluetooth controller or Switch Pro controller into pairing mode.
+1. Put an Xbox Bluetooth controller, Switch Pro controller, or PS5 DualSense/DualSense Edge into pairing mode. For DualSense, hold **PS** and **Create** together until the light bar flashes; then release both buttons.
 2. Select **Scan for controllers**. The scan stops after 30 seconds.
 3. Select **Pair & connect** beside the intended controller. Existing pairings offer **Connect**, **Disconnect**, and **Forget**.
 4. Wait for **Input ready**. Center both sticks, release all buttons, and select **Enable gamepad control**.
 
-Pairing and enabling the input source do not arm motors. Default buttons are Menu/Start for walk, the bottom face button (Xbox A) for default pose, and the right face button (Xbox B) for torque off. Move sticks directly; no LB modifier is required. Centering the sticks zeros movement. In ordinary walking, left Y maps to forward 0.2 / backward 0.18 m/s, left X to strafe ±0.3 m/s, and right X to yaw ±1.0 rad/s. In Roller mode the ranges are forward/backward ±0.4 m/s, strafe 0 and yaw ±0.25 rad/s. The input deadzone is 14% and remaining travel is rescaled to full range.
+Pairing and enabling the input source do not arm motors. Default buttons are Menu/Start for walk, the bottom face button (Xbox A) for default pose, and the right face button (Xbox B) for torque off. Move sticks directly; no LB modifier is required. Centering the sticks zeros movement. In ordinary walking, left Y maps to forward 0.2 / backward 0.18 m/s, left X to strafe ±0.3 m/s, and right X to yaw ±1.0 rad/s. In Roller mode the ranges are forward/backward ±0.4 m/s, strafe 0 and yaw ±0.25 rad/s. D-pad left/right turn the head by default; head presets require Walk mode and are unavailable in Roller mode. The input deadzone is 14% and remaining travel is rescaled to full range.
 
 While gamepad control is enabled, periodic browser movement messages are ignored. Explicit browser mode controls and Torque off remain available. A disconnected/replaced gamepad, stale input snapshot, or failed worker connection disarms and releases the input source. Reconnection requires explicitly enabling control again. Calibration and servo setup release gamepad ownership.
 
@@ -16,11 +16,11 @@ While gamepad control is enabled, periodic browser movement messages are ignored
 Disable gamepad control, choose **Bind** beside an action, release any held buttons, then press one controller button within 15 seconds. Learning consumes input without executing robot actions. A disconnect, timeout, multiple presses, or duplicate assignment leaves existing bindings unchanged. Use **Clear**, **Cancel binding**, or **Restore defaults** as needed. Keep a button assigned to **Torque off**.
 
 - **Walk / get up** also stands Duck up from its seated posture.
-- **Sit**, **Roller mode**, **Left kick**, and **Right kick** start unassigned. Existing custom bindings carry forward.
+- **Sit**, **Roller mode**, **Left kick**, **Right kick**, and **Centre head** start unassigned. **Turn head left/right** prefer D-pad left/right; if those buttons are already assigned, free buttons are chosen automatically. Existing custom bindings carry forward.
 - **Roller mode** switches between normal walking and roller skating. Centre the sticks after switching to resume movement.
 - **Duck calls** offers all seven sounds from the cockpit, each unassigned by default. Press its bound button once to play a call through Duck's speaker.
 
-Mappings are saved atomically in `data/gamepad-bindings.json` and survive app and board restarts. Learning runs on the board. Press counters from evdev retain short presses between web polls.
+Mappings are saved atomically in `data/gamepad-bindings.json` and survive app and board restarts. Learning runs on the board. Press counters from evdev retain short presses between web polls. L2/R2 are bindable on both evdev and hidraw inputs; the hidraw reader also treats an analog trigger above 32/255 as pressed when the digital trigger bit is absent.
 
 ## Architecture and installation
 
@@ -49,6 +49,10 @@ Remotes named `Unitree-*` offer **Connect BLE**. `Unitree-35630A` was verified w
 ## Compatibility
 
 Xbox support requires a Bluetooth-capable controller; older proprietary Xbox Wireless models require a suitable receiver and driver. Input mappings follow Linux gamepad button positions, not Nintendo's printed A/B labels. Switch Pro requires `hid-nintendo`; the stock kernel on this board initially had `CONFIG_HID_NINTENDO` disabled. The Linux v7.0 driver has now been compiled against `7.0.0-g122c2c22d838` and loaded successfully. To reproduce the installation on a matching Linux 7.0 system, run `sudo sh tools/gamepad/install-nintendo-driver.sh`; the installer verifies pinned upstream source checksums. Separate Joy-Cons are not combined into a two-stick controller by this service. Third-party controllers work if Linux exposes the standard two-stick gamepad input capabilities.
+
+PS5 DualSense and DualSense Edge are supported (Sony VID `054C`, PID `0CE6` and `0DF2`). When the kernel provides the mainline `hid-playstation` driver, its normal evdev input is used. On UNO Q kernels built without `CONFIG_HID_PLAYSTATION`, the service detects the controller through hidraw and parses the Sony Bluetooth report in userspace, so the right stick is decoded correctly instead of being stuck at one corner and both triggers can be bound through either their digital bits or analog values. USB DualSense still requires `hid-playstation`.
+
+Linux maps **Cross/Circle/Square/Triangle** to `BTN_SOUTH/BTN_EAST/BTN_WEST/BTN_NORTH`, so the default bottom-face and right-face bindings keep their Xbox A/B positions: **Cross** is default pose and **Circle** is torque off. **Options** is the default walk/get-up button; **Create** maps to Back/Select and **PS** to Guide. L2/R2 and the D-pad are also exposed to the binding page as `lt`, `rt`, `up`, `down`, `left`, and `right`. If a controller is not detected, check `dmesg | grep -i playstation`, `cat /sys/class/hidraw/hidraw*/device/uevent`, and `evtest`.
 
 Driver source: Linux v7.0 `drivers/hid/hid-nintendo.c` and `hid-ids.h` from https://github.com/torvalds/linux/tree/v7.0/drivers/hid . Compile against the exact running kernel headers; a kernel upgrade requires rebuilding the module. Do not force-load a mismatched module.
 

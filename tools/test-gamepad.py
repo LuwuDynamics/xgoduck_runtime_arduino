@@ -2,6 +2,7 @@
 import ast
 import json
 import tempfile
+import zlib
 from pathlib import Path
 import sys
 import threading
@@ -11,7 +12,8 @@ from unittest.mock import Mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT/'python'), str(ROOT/'tools/gamepad')]
-from input_reader import normalize, is_gamepad
+from input_reader import normalize, is_gamepad, gamepad_name, button_state
+from dualsense_hidraw import parse_report
 from duck_sound import KINDS
 # Avoid FastAPI/httpx dependencies for local tests; exercise actual control code.
 source = ast.parse((ROOT/'python/gamepad.py').read_text())
@@ -88,6 +90,79 @@ class GamepadTest(unittest.TestCase):
         self.assertFalse(is_gamepad({1:[30,31],3:[0,1]}))
         self.assertTrue(is_gamepad({1:[304,305],3:[0,1,3,4]}))
 
+    def test_dualsense_identity_and_button_mapping(self):
+        class Axis:
+            def __init__(self, value, low=0, high=255):
+                self.value, self.min, self.max = value, low, high
+
+        class SonyInfo:
+            vendor, product = 0x054C, 0x0CE6
+
+        class DualSense:
+            name, info = 'Wireless Controller', SonyInfo()
+
+            def absinfo(self, code):
+                return {2: Axis(200), 5: Axis(0), 16: Axis(-1, -1, 1), 17: Axis(1, -1, 1)}.get(code)
+
+        dev = DualSense()
+        self.assertEqual(gamepad_name(dev), 'PlayStation DualSense')
+        state = button_state(dev, [304, 310])
+        self.assertTrue(state['south'])
+        self.assertTrue(state['lb'])
+        self.assertTrue(state['lt'])  # L2 analogue fallback
+        self.assertFalse(state['rt'])
+        self.assertTrue(state['left'])
+        self.assertTrue(state['down'])
+        self.assertFalse(state['right'])
+        self.assertFalse(state['up'])
+        self.assertTrue(is_gamepad({1: [304, 305, 307, 308, 310, 311, 312, 313, 314, 315, 316, 317, 318],
+                                    3: [0, 1, 2, 3, 4, 5, 16, 17]}))
+
+    def test_dualsense_edge_identity(self):
+        info = type('EdgeInfo', (), {'vendor': 0x054C, 'product': 0x0DF2})()
+        dev = type('Edge', (), {'name': 'Wireless Controller', 'info': info})()
+        self.assertEqual(gamepad_name(dev), 'PlayStation DualSense Edge')
+
+    def test_dualsense_minimal_hidraw_report(self):
+        raw = bytes([1, 128, 128, 220, 20, 0x08, 0x20, 0, 0, 0])
+        parsed = parse_report(raw)
+        self.assertIsNotNone(parsed)
+        axes, buttons = parsed
+        self.assertEqual((axes['lx'], axes['ly']), (0., 0.))
+        self.assertGreater(axes['rx'], 0.5)
+        self.assertLess(axes['ry'], -0.5)
+        self.assertTrue(buttons['start'])
+        self.assertFalse(buttons['west'])
+        self.assertIsNone(parse_report(raw[:-1]))
+
+    def test_dualsense_hidraw_analog_triggers_are_bindable(self):
+        l2 = bytes([1, 128, 128, 128, 128, 0x08, 0, 0, 255, 0])
+        r2 = bytes([1, 128, 128, 128, 128, 0x08, 0, 0, 0, 255])
+        self.assertTrue(parse_report(l2)[1]['lt'])
+        self.assertFalse(parse_report(l2)[1]['rt'])
+        self.assertTrue(parse_report(r2)[1]['rt'])
+        self.assertFalse(parse_report(r2)[1]['lt'])
+
+    def test_dualsense_hidraw_report(self):
+        raw = bytearray(78)
+        raw[0], raw[1] = 49, 1
+        raw[2:8] = bytes([128, 128, 220, 20, 0, 0])  # left centred, right up-right
+        raw[9] = 0x08  # hat centre, buttons[0]
+        raw[10] = 0x20  # Options / Start, buttons[1]
+        crc = zlib.crc32(bytes((0xA1,)), 0xFFFFFFFF)
+        crc = ~zlib.crc32(bytes(raw[:-4]), crc) & 0xFFFFFFFF
+        raw[-4:] = crc.to_bytes(4, 'little')
+        parsed = parse_report(bytes(raw))
+        self.assertIsNotNone(parsed)
+        axes, buttons = parsed
+        self.assertGreater(axes['rx'], 0.5)
+        self.assertLess(axes['ry'], -0.5)
+        self.assertTrue(buttons['start'])
+        self.assertFalse(buttons['west'])
+        self.assertFalse(any(buttons[k] for k in ('left', 'right', 'up', 'down')))
+        raw[2] ^= 0xFF
+        self.assertIsNone(parse_report(bytes(raw)))
+
     def test_arm_requires_new_button_press_without_lb(self):
         self.data['buttons']['start']=True
         self.g.consume(self.data)
@@ -161,6 +236,37 @@ class GamepadTest(unittest.TestCase):
             loaded = GamepadControl(self.c, Mock(), self.g.bindings_path)
         self.assertEqual(loaded.bindings['sit'], 'west')
 
+    def test_learning_accepts_l2_and_r2(self):
+        for button in ('lt', 'rt'):
+            self.learn('pick')
+            self.data['buttons'] = {button: True}
+            self.g.consume(self.data)
+            self.assertEqual(self.g.bindings['pick'], button)
+            self.assertEqual(json.loads(self.g.bindings_path.read_text())['pick'], button)
+            self.data['buttons'] = {}
+
+    def test_head_bindings_turn_head_in_walk_mode(self):
+        self.c.mode = 'policy'
+        self.c.feedback = Mock(enabled=True)
+        self.c.head = [0., 0., 0., 0.]
+        self.g.bindings.update(left_kick=None, right_kick=None,
+                               head_left='up', head_right='down', head_center='back')
+        for button, yaw in (('up', .3), ('down', -.3), ('back', 0.)):
+            self.c.command.reset_mock()
+            self.g.consume(dict(self.data, buttons={button: True}))
+            head_calls = [call for call in self.c.command.call_args_list
+                          if call.kwargs.get('head') is not None]
+            self.assertTrue(head_calls)
+            self.assertEqual(head_calls[0].kwargs['head'][2], yaw)
+
+    def test_head_bindings_reject_roller_mode(self):
+        self.c.mode = 'policy'
+        self.c.feedback = Mock(enabled=True)
+        self.c.roller_mode = True
+        self.g.bindings.update(head_left='up')
+        self.g.consume(dict(self.data, buttons={'up': True}))
+        self.assertEqual(self.g.status()['error'], 'stand up before switching roller mode')
+
     def test_learning_waits_for_release_and_rejects_duplicate(self):
         self.data['buttons']['east'] = True
         self.learn()
@@ -218,10 +324,25 @@ class GamepadTest(unittest.TestCase):
         self.g.bindings_path.write_text(json.dumps(saved))
         with unittest.mock.patch.object(threading.Thread, 'start'):
             loaded = GamepadControl(self.c, Mock(), self.g.bindings_path)
-        expected = dict(saved, sit=None, roller=None, left_kick=None, right_kick=None) | dict.fromkeys(ns['SOUND_BINDINGS'])
+        expected = dict(saved, sit=None, roller=None, left_kick=None, right_kick=None,
+                        head_left='left', head_right='right', head_center=None) | dict.fromkeys(ns['SOUND_BINDINGS'])
         self.assertEqual(loaded.bindings, expected)
         self.assertEqual(loaded.binding_message, '')
         self.assertEqual(json.loads(self.g.bindings_path.read_text()), saved)
+
+    def test_legacy_head_defaults_move_to_free_buttons_on_conflict(self):
+        saved = dict(walk='north', hold='east', off='south', pick='rb', roulade='lb',
+                     sit='down', left_kick='left', right_kick='right')
+        self.g.bindings_path.write_text(json.dumps(saved))
+        with unittest.mock.patch.object(threading.Thread, 'start'):
+            loaded = GamepadControl(self.c, Mock(), self.g.bindings_path)
+        self.assertEqual(loaded.binding_message, '')
+        self.assertEqual(loaded.bindings['left_kick'], 'left')
+        self.assertEqual(loaded.bindings['right_kick'], 'right')
+        self.assertEqual(loaded.bindings['head_left'], 'up')
+        self.assertEqual(loaded.bindings['head_right'], 'back')
+        self.assertEqual(len(set(b for b in loaded.bindings.values() if b)),
+                         len([b for b in loaded.bindings.values() if b]))
 
     def test_sit_then_walk_stands_from_the_seated_pose(self):
         self.g.bindings['sit'] = 'north'
