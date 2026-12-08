@@ -25,17 +25,56 @@ ADAPTER = 'org.bluez.Adapter1'
 AGENT = 'org.bluez.Agent1'
 
 
+HID_UUIDS = {
+    '00001124-0000-1000-8000-00805f9b34fb',
+    '00001812-0000-1000-8000-00805f9b34fb',
+}
+CONTROLLER_NAMES = (
+    'xbox', 'gamepad', 'controller', 'joy-con', 'joycon', '8bitdo',
+    'dualsense', 'dualshock', 'gamesir', 'flydigi', 'gulikit',
+    'beitong', 'sn30', 'sf30', 'wireless pad',
+)
+NON_GAMEPAD_NAMES = ('keyboard', 'mouse', 'trackpad', 'touchpad', 'stylus', 'pencil')
+MAC_RE = re.compile(r'^(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$')
+
+
+def clear_bluez_cache(adapter_addr, device_addr, root=Path('/var/lib/bluetooth')):
+    if not adapter_addr or not device_addr:
+        return False
+    adapter = str(adapter_addr).upper()
+    device = str(device_addr).upper()
+    if not (MAC_RE.fullmatch(adapter) and MAC_RE.fullmatch(device)):
+        return False
+    cache_file = Path(root) / adapter / 'cache' / device
+    try:
+        cache_file.unlink(missing_ok=True)
+        return True
+    except OSError:
+        return False
+
+
 def is_unitree_remote(p):
     return str(p.get('Name', p.get('Alias', ''))).lower().startswith('unitree-')
 
 
 def candidate(p):
-    name = str(p.get('Name', '')).lower()
+    if is_unitree_remote(p):
+        return True
+    name = str(p.get('Name', p.get('Alias', ''))).lower()
+    icon = str(p.get('Icon', '')).lower()
+    appearance = int(p.get('Appearance', 0))
     cls = int(p.get('Class', 0))
-    return (is_unitree_remote(p) or str(p.get('Icon', '')) == 'input-gaming' or
-            int(p.get('Appearance', 0)) in (0x3c3, 0x3c4) or
-            (cls & 0x1f00 == 0x500 and (cls & 0x3c) in (4, 8)) or
-            any(s in name for s in ('xbox', 'gamepad', 'controller', 'joy-con', '8bitdo')))
+    if (icon in ('input-keyboard', 'input-mouse', 'input-tablet')
+            or appearance in (0x3c1, 0x3c2)
+            or (cls & 0x1f00 == 0x500 and (cls & 0xc0) != 0 and (cls & 0x3c) not in (4, 8))
+            or any(bad in name for bad in NON_GAMEPAD_NAMES)):
+        return False
+    uuids = {str(u).lower() for u in p.get('UUIDs', ())}
+    return (icon == 'input-gaming'
+            or appearance in (0x3c0, 0x3c3, 0x3c4)
+            or (cls & 0x1f00 == 0x500 and (cls & 0x3c) in (4, 8, 12))
+            or bool(uuids & HID_UUIDS)
+            or any(s in name for s in CONTROLLER_NAMES))
 
 
 class Rejected(dbus.DBusException):
@@ -62,7 +101,7 @@ class Agent(dbus.service.Object):
     @dbus.service.method(AGENT, in_signature='os', out_signature='')
     def AuthorizeService(self, device, uuid):
         self.check(device)
-        if str(uuid).lower() not in ('00001124-0000-1000-8000-00805f9b34fb', '00001812-0000-1000-8000-00805f9b34fb'):
+        if str(uuid).lower() not in HID_UUIDS:
             raise Rejected('Only gamepad HID services are allowed.')
 
     @dbus.service.method(AGENT, in_signature='o', out_signature='s')
@@ -87,6 +126,8 @@ class Bluetooth:
         self.lock = threading.RLock()
         self.state = {'available': False, 'devices': [], 'error': '', 'busy': False}
         self.pending = None
+        self.adapter = None
+        self.adapter_address = ''
         self.paths = {}
         self.scan_until = 0
         self.reader = InputReader()
@@ -101,7 +142,7 @@ class Bluetooth:
         self.refresh()
         GLib.timeout_add(750, self.refresh)
 
-    def snapshot(self):
+    def input_snapshot(self):
         with self.lock:
             hid, remote = self.reader.snapshot(), self.unitree.snapshot()
             devices = [dict(d, selected=d['selected'] and not self.remote_selected) for d in hid['devices']]
@@ -109,7 +150,11 @@ class Bluetooth:
                 devices.append(dict(path=remote['path'], name=remote['name'], selected=self.remote_selected))
             data = dict(remote if self.remote_selected else hid)
             data['devices'] = devices
-            return dict(bluetooth=dict(self.state), input=data, usb=self.usb.status())
+            return data
+
+    def snapshot(self):
+        with self.lock:
+            return dict(bluetooth=dict(self.state), input=self.input_snapshot(), usb=self.usb.status())
 
     def refresh(self):
         try:
@@ -132,6 +177,7 @@ class Bluetooth:
                     trusted=bool(p.get('Trusted')), rssi=int(p['RSSI']) if 'RSSI' in p else None))
             self.paths = paths
             a = adapters[0][1] if adapters else {}
+            self.adapter_address = str(a.get('Address', '')).upper()
             with self.lock:
                 self.state.update(available=bool(adapters), powered=bool(a.get('Powered')),
                     discovering=bool(a.get('Discovering')), devices=devices,
@@ -248,7 +294,11 @@ class Bluetooth:
         if action == 'disconnect':
             iface.Disconnect(reply_handler=lambda: self.finish(), error_handler=self.finish, timeout=15)
         elif action == 'forget':
-            dbus.Interface(obj, ADAPTER).RemoveDevice(path, reply_handler=lambda: self.finish(),
+            target_addr = address.upper()
+            def forgotten():
+                clear_bluez_cache(self.adapter_address, target_addr)
+                self.finish()
+            dbus.Interface(obj, ADAPTER).RemoveDevice(path, reply_handler=forgotten,
                                                        error_handler=self.finish, timeout=15)
         else:
             self.stop_scan()
@@ -267,6 +317,7 @@ class Bluetooth:
             if bool(props.Get(DEVICE, 'Paired', timeout=3)):
                 connect()
             else:
+                clear_bluez_cache(self.adapter_address, address.upper())
                 iface.Pair(reply_handler=connect, error_handler=self.finish, timeout=50)
 
 
@@ -284,7 +335,12 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
     def do_GET(self):
-        self.respond(200, self.server.manager.snapshot()) if self.path == '/status' else self.respond(404, {'error': 'Not found'})
+        if self.path == '/status':
+            self.respond(200, self.server.manager.snapshot())
+        elif self.path == '/input':
+            self.respond(200, {'input': self.server.manager.input_snapshot()})
+        else:
+            self.respond(404, {'error': 'Not found'})
 
     def do_POST(self):
         try:

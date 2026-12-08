@@ -647,9 +647,9 @@ const pixel=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR
     assert.equal(writes.length,beforeKeys,'A key held through the notice must not start driving.');
     await desktop.keyboard.up('w');
     await desktop.keyboard.down('w');
-    await waitMotion(body=>body?.kind==='begin'&&body.twist[0]>0);
+    await waitMotion(body=>body?.kind==='begin'&&Math.abs(body.twist[0]-.05)<1e-9);
     await desktop.keyboard.down('a');await desktop.keyboard.down('q');
-    await waitMotion(body=>body?.kind==='drive'&&body.twist.every(axis=>axis>0));
+    await waitMotion(body=>body?.kind==='drive'&&body.twist[0]>.08&&body.twist[1]>.03&&body.twist[1]<=.15&&body.twist[2]>.12&&body.twist[2]<=.5);
     await desktop.keyboard.up('a');await desktop.keyboard.up('q');
     await desktop.keyboard.up('w');
     await waitMotion(body=>body?.kind==='release');
@@ -708,6 +708,7 @@ const pixel=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR
     await control.goto(origin+':9527/');
     const controlNotice=control.locator('#hardware-check');
     await controlNotice.getByRole('heading',{name:'运动前，请检查扩展板和保护壳'}).waitFor();
+    assert.match(await controlNotice.innerText(), /左右两侧各装一颗 M2 × 6 螺丝/);
     for(const src of ['hardware-insulation.webp','hardware-rear-cover.webp']){
       assert.ok(await controlNotice.locator('img[src="'+src+'"]').isVisible());
     }
@@ -744,7 +745,7 @@ const pixel=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR
     assert.deepEqual(modes().slice(modeWrites),['off'],'Confirming must not change the mode or replay the original command.');
     await control.reload();
     assert.equal(await controlNotice.isVisible(),false);
-    await hold.click();
+    await Promise.all([control.waitForResponse(response=>response.url().endsWith('/api/mode') && response.request().postDataJSON()?.mode==='hold'), hold.click()]);
     assert.equal(modes().at(-1),'hold');
     await control.locator('#language').click();
     assert.equal(await summary.innerText(),'Unsteady walking?');
@@ -783,7 +784,8 @@ const pixel=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR
     gamepadConnected=true;
     await binding.locator('#padLink').click();
     const gamepadFrame=binding.frameLocator('#settingsFrame');
-    await gamepadFrame.getByRole('heading',{name:'USB 连接',exact:true}).waitFor();
+    await gamepadFrame.getByRole('heading',{name:'蓝牙手柄',exact:true}).waitFor();
+    await gamepadFrame.locator('.usb-settings').waitFor({state:'hidden'});
     await gamepadFrame.getByText('蓝牙已开启',{exact:true}).waitFor();
     await gamepadFrame.getByRole('button',{name:'扫描手柄',exact:true}).click();
     await gamepadFrame.getByText('正在扫描 · 25 秒',{exact:true}).waitFor();
@@ -797,7 +799,7 @@ const pixel=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR
     await gamepadFrame.getByRole('heading',{name:'Bluetooth controllers',exact:true}).waitFor();
     assert.equal(await gamepadFrame.locator('html').getAttribute('lang'),'en');
     assert.equal(await gamepadFrame.getByRole('button',{name:'Disconnect',exact:true}).count(),1);
-    await gamepadFrame.getByRole('switch',{name:'USB Host: On'}).waitFor();
+    await gamepadFrame.locator('.usb-settings').waitFor({state:'hidden'});
     await binding.evaluate(()=>window.DuckI18n.setLanguage('zh'));
     await gamepadFrame.getByRole('button',{name:'断开连接',exact:true}).waitFor();
     assert.equal(await gamepadFrame.locator('html').getAttribute('lang'),'zh-CN');
@@ -822,17 +824,39 @@ const pixel=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR
     assert.equal(gamepadEnabled,false,'Enabling a controller from the cockpit also requires a fresh click after the notice.');
     await enable.click();
     await gamepadFrame.getByText('已启用',{exact:true}).waitFor();
+    assert.equal(await binding.locator('#padLink').textContent(),'手柄控制中');
     await gamepadFrame.locator('#error').waitFor({state:'hidden'});
     gamepadConnected=false;
     await gamepadFrame.getByText('手柄操作失败，请检查连接后重试。',{exact:true}).waitFor();
     gamepadConnected=true;
     gamepadBluetoothError='';
+    await binding.locator('#closeConfig').click();
+    await binding.locator('#padControl').waitFor({state:'visible'});
+    assert.equal(await binding.locator('#padControl').textContent(),'停止遥控');
+    await binding.locator('#padControl').click();
+    await binding.locator('#padControl:has-text("启用遥控")').waitFor();
+    assert.equal(gamepadEnabled,false);
+    assert.equal(await binding.locator('#padLink').textContent(),'手柄已就绪');
+    await binding.locator('#padControl').click();
+    await binding.locator('#padControl:has-text("停止遥控")').waitFor();
+    assert.equal(gamepadEnabled,true);
+    assert.equal(await binding.locator('#padLink').textContent(),'手柄控制中');
+    await binding.evaluate(()=>window.DuckI18n.setLanguage('en'));
+    assert.equal(await binding.locator('#padControl').textContent(),'Stop pad');
+    await binding.locator('#padControl').click();
+    await binding.locator('#padControl:has-text("Enable pad")').waitFor();
+    assert.equal(gamepadEnabled,false);
+    gamepadConnected=false;
+    await binding.locator('#padControl').waitFor({state:'hidden'});
+    gamepadConnected=true;
     await binding.close();
 
     const standaloneGamepad=await browser.newPage({locale:'fr-FR',viewport:{width:390,height:844}});
     standaloneGamepad.on('pageerror',error=>errors.push(error.message));
     await standaloneGamepad.route('http://duck-mobile.test:9527/**',mockCockpit);
     await standaloneGamepad.goto('http://duck-mobile.test:9527/gamepad.html');
+    await standaloneGamepad.getByRole('heading',{name:'USB connection',exact:true}).waitFor();
+    await standaloneGamepad.getByRole('switch',{name:'USB Host: On'}).waitFor();
     await standaloneGamepad.getByRole('heading',{name:'Bluetooth controllers',exact:true}).waitFor();
     assert.equal(await standaloneGamepad.title(),'Gamepad · XGO Duck');
     await standaloneGamepad.locator('#language').click();

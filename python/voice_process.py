@@ -41,6 +41,7 @@ class Runtime:
         self.info = dict(state='starting', message='', bound=None)
         self.next_attempt = 0.
         self.session_settings = None
+        self._applied_aec = None
         self.audio_ready = False
         self.capture_channels = CaptureChannels()
         self.connection_sounds = ConnectionSounds(self.play_connection_sound)
@@ -200,21 +201,28 @@ class Runtime:
             provisioned_bound=self.onboarding.bound, **audio_options,
             send_wake_word_data=False, auto_start_chat=False, ambient_sound={'enabled': False},
             audio=dict(output_sample_rate=16000, input_device=input_index, output_device=output_index,
-                       input_channels=channels, input_latency=.32, output_latency=.5, prebuffer_ms=1000, aec_ref_delay_ms=500),
+                       input_channels=channels, input_latency=.32, output_latency=.5, prebuffer_ms=360, aec_ref_delay_ms=600),
             wakeword=dict(wakeword, interrupt_playback=True), wake_phrase=wake_phrase,
             input_transform=capture_gain.pcm,
             output_transform=aec_playback_transform(self.volume, cfg['aec_output_headroom_db'],
-                lambda: (app.audio is not None and app.audio.aec_enabled
-                         and app.audio._capture_enabled and app.audio.input_stream is not None)),
+                lambda: (app.audio is not None and (app.audio.aec_enabled or app.audio.wake_echo_cancel)
+                         and app.audio._capture_enabled and app.audio.input_stream is not None),
+                knee_volume=30),
             input_downmix=self.capture_channels.pcm,
             tts_mouth_enabled=cfg['tts_mouth_enabled'], output_observer=self.mouth.observe,
-            output_reset_observer=self.mouth.stop,
+            output_reset_observer=self.mouth.stop, output_stall_observer=self._on_output_stall,
             robot_factory=lambda: DuckThing(self.motion_port, self.token, self.config, session=session_id,
                                             sound_player=lambda kind: app.mcp_quack(kind)),
             vision_factory=lambda device, client: USBVision(device, client, self.bench)))
         app.status_callback = lambda state, text: self.update(state=state, message=text, bound=app.bound)
         app._duck_session = session_id
         return app
+
+    @staticmethod
+    def _on_output_stall(stall_ms):
+        print(f'[voice] USB speaker ALSA stream wedged for {stall_ms:.0f}ms; '
+              'exiting (75) so kernel releases card and supervisor restarts voice.', flush=True)
+        os._exit(75)
 
     async def chat_session(self, cfg):
         url = ota_url(cfg)
@@ -275,7 +283,7 @@ class Runtime:
                 raise ValueError('Select cn or global.')
             return self.config.select_region(body['cloud_region'])
         if method == 'POST' and path == '/battery-warning':
-            self.bench.play_battery_warning()
+            self.bench.play_battery_warning(reminder=body.get('reminder') is True)
             return {'ok': True}
         if method == 'POST' and path == '/duck-call':
             kind = body.get('kind')
@@ -311,12 +319,24 @@ class Runtime:
                     onboarding_task.result()
                     raise RuntimeError('Onboarding lifecycle stopped unexpectedly.')
                 settings = ({k: v for k, v in cfg.items()
-                             if k not in ('volume', 'voice_motion_enabled', 'remote_motion_enabled')},
+                             if k not in ('volume', 'voice_motion_enabled', 'remote_motion_enabled', 'enable_aec')},
                             self.onboarding.generation)
                 if settings != self.session_settings:
                     await self.stop_session()
                     self.session_settings = settings
+                    self._applied_aec = cfg['enable_aec']
                     self.next_attempt = 0
+                elif (self.app is not None and not getattr(self.app, '_closing', False)
+                      and cfg['enable_aec'] != self._applied_aec):
+                    want_aec = bool(cfg['enable_aec'])
+                    self._applied_aec = want_aec
+                    if bool(getattr(self.app, 'aec_enabled', want_aec)) != want_aec:
+                        apply_aec = getattr(self.app, 'apply_aec_enabled', None)
+                        if callable(apply_aec):
+                            try:
+                                apply_aec(want_aec)
+                            except Exception as exc:
+                                print(f'[voice] Live AEC toggle failed: {exc}', flush=True)
                 setup = self.onboarding.snapshot()
                 cloud_ready = self.onboarding.ready_for(ota_url(cfg))
                 cloud_connected = bool(cloud_ready and self.app is not None and self.app.bound is True

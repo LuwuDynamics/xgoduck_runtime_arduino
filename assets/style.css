@@ -37,3 +37,14 @@
 #voltage-dialog { width: min(460px, calc(100% - 24px)); max-height: calc(100dvh - 24px); padding: 20px; border: 1px solid #476477; border-radius: 14px; color: #e8f1f5; background: #13202c; }
 #voltage-dialog::backdrop { background: #040a10bf; }
 #voltage-dialog form { margin: 0; text-align: right; }
+
+.servo-heading { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 6px; }
+.servo-note { margin: 0; padding: 0; border: 0; background: none; font-size: 12px; }
+.servo-note summary { color: #f1ca86; cursor: pointer; }
+.servo-note[data-recent="true"] summary { color: #aebccd; }
+.servo-note p { margin: 4px 0; color: #dce5ef; overflow-wrap: anywhere; }
+#servo-protection { border-inline-start-width: 4px; }
+#servo-release-notice { font-size: 13px; color: #f1ca86; }
+#message:empty { display: none; }
+#dismiss-control-tip { padding: 3px 9px; margin-inline-start: 6px; font-size: 13px; }
+.walking-help-body p + p { margin-top: 8px; }

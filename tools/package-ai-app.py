@@ -15,14 +15,20 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 FOLDERS = ('assets', 'python', 'sketch', 'tools', 'docs', 'provenance', 'tests')
 FILES = ('app.yaml', 'README.md', 'README_CN.md', 'LICENSE', 'version.txt', '.gitignore', '.dockerignore')
-IGNORED = {'.git', '.cache', '.build', '.venv', '__pycache__', 'dist', 'data', 'offline'}
+IGNORED = {'.git', '.cache', '.pytest_cache', '.build', '.venv', '__pycache__', 'dist', 'data', 'offline'}
+
+
+def local_only(path):
+    return (path == Path('tools/deploy_clean_roulade.py')
+            or (path.parent == Path('python') and path.suffix == '.onnx'
+                and path.name.startswith(('xgoduck_roulade_', 'xgoduck_sitstand_'))))
 
 
 def selected(root):
     paths = [root / name for name in FILES if (root / name).is_file()]
     for folder in FOLDERS:
         paths.extend(path for path in (root / folder).rglob('*')
-                     if path.is_file() and not path.is_symlink()
+                     if path.is_file() and not path.is_symlink() and not local_only(path.relative_to(root))
                      and not any(part in IGNORED for part in path.relative_to(root).parts)
                      and path.suffix != '.pyc' and path.name not in ('.env', '.DS_Store'))
     return sorted(paths)

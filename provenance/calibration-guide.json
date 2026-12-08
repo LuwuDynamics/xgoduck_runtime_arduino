@@ -80,7 +80,7 @@
   ],
   "sha256": {
     "assets/calibrate.html": "52a45290c09d7bcd2bfce2253e5df7777e070115ced7f587fd54972675907d3d",
-    "assets/calibrate.js": "0661bb05d560c92d7320b4d7d8ecff40cc2474da2e4ef8546dc452dd82e3e6b5",
+    "assets/calibrate.js": "88c66b7b37d3c0474a8426d6b1d21fae8c59d2c7c758190ff397ac4979d543eb",
     "assets/calibrate.css": "403fc69cb822e2daf002473237d4198db7d447f75a3db9f6582a5e3b5fde6471",
     "assets/imu-calibration-pose.png": "eb0415f86555cab9fb6f70d017b55aff6ad9dc6ec8e81775bac0a20177ff1da5",
     "assets/calibrate-joints.json": "78059f090b2f869203306a264dc8aef5242c71e4cbacf3a3c1acb929e1730989",

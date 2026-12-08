@@ -19,5 +19,7 @@ sha256sum -c SHA256SUMS
 printf 'obj-m += hid-nintendo.o\n' > Makefile
 make -j1 -C "/lib/modules/$kernel/build" M="$build_dir" modules
 install -D -m 0644 hid-nintendo.ko "/lib/modules/$kernel/updates/duck/hid-nintendo.ko"
+install -d -m 0755 /etc/modules-load.d
+printf 'hid-nintendo\n' > /etc/modules-load.d/duck-nintendo.conf
 depmod -a
 modprobe hid-nintendo

@@ -38,6 +38,7 @@ class VoiceMotionTest(unittest.TestCase):
             policy.action_scale, policy.action_alpha, policy.action_alpha_head = .8, .5, .5
         self.c.recovery.angle_deg = 0.
         self.c.feedback.mask = 0x7fff
+        self.c.filtered['angles_deg'] = list(fixture.ns['DEFAULT_DEG'])
         self.motion_status = dict(full_robot_ready=True, mcu_watchdog=False, mcu_command_age_us=10000)
         self.c.status = Mock(side_effect=lambda: dict(self.motion_status, mode=self.c.mode,
             enabled=self.c.feedback.enabled, recovery=self.c.recovery.status(),
@@ -455,7 +456,7 @@ class VoiceMotionTest(unittest.TestCase):
         reply, data = self.call_mcp(mcp, 'Duck.RemoteMove', dict(args, sequence=5))
         self.assertFalse(reply['isError'], data)
         self.assertEqual(data['execution']['status'], 'accepted')
-        self.assertEqual(self.c.twist, [.075, 0, 0])
+        self.assertEqual(self.c.twist, [.1, 0, 0])
 
     def test_remote_direction_can_arm_from_off_but_torque_off_retires_the_key(self):
         self.access.remote_allowed = lambda: True
@@ -592,10 +593,11 @@ class VoiceMotionTest(unittest.TestCase):
 
     def test_mcp_voice_linear_speeds_have_their_own_cap_and_keep_turn_bounds(self):
         mcp = self.mcp()
-        commands = [('Duck.Move', {'direction': 'forward', 'speed': .15, 'seconds': 2}, [.15, 0, 0]),
-                    ('Duck.Move', {'direction': 'backward', 'speed': .15, 'seconds': 2}, [-.15, 0, 0]),
-                    ('Duck.Move', {'direction': 'left', 'speed': .15, 'seconds': 2}, [0, .15, 0]),
-                    ('Duck.Move', {'direction': 'right', 'speed': .15, 'seconds': 2}, [0, -.15, 0]),
+        commands = [('Duck.Move', {'direction': 'forward', 'speed': .2, 'seconds': 2}, [.2, 0, 0]),
+                    ('Duck.Move', {'direction': 'backward', 'speed': .2, 'seconds': 2}, [-.2, 0, 0]),
+                    ('Duck.Move', {'direction': 'left', 'speed': .3, 'seconds': 2}, [0, .3, 0]),
+                    ('Duck.Move', {'direction': 'right', 'speed': .3, 'seconds': 2}, [0, -.3, 0]),
+                    ('Duck.Turn', {'yaw_rate': .5, 'seconds': 2}, [0, 0, .5]),
                     ('Duck.Turn', {'yaw_rate': 1., 'seconds': 2}, [0, 0, 1.])]
         for name, arguments, twist in commands:
             with self.subTest(name=name, arguments=arguments):
@@ -605,8 +607,8 @@ class VoiceMotionTest(unittest.TestCase):
                 self.assertEqual(self.c.twist, twist)
                 self.assertFalse(self.c.arm_pending)
                 self.access.cancel('test')
-        for direction, speed in [('forward', .150001), ('backward', .150001), ('left', .150001),
-                                 ('right', .150001), ('forward', .2), ('forward', .4),
+        for direction, speed in [('forward', .200001), ('backward', .200001), ('left', .300001),
+                                 ('right', .300001), ('forward', .4),
                                  ('forward', float('nan')), ('forward', True)]:
             with self.subTest(direction=direction, speed=speed):
                 reply = mcp.handle_message({'id': 2, 'method': 'tools/call',
@@ -616,7 +618,7 @@ class VoiceMotionTest(unittest.TestCase):
                 self.assertEqual(self.c.twist, [0, 0, 0])
         self.access.remote_allowed = lambda: True
         with self.assertRaisesRegex(ValueError, 'bounds'):
-            self.move(twist=[.2, 0, 0], remote=True, duration=.7,
+            self.move(twist=[.200001, 0, 0], remote=True, duration=.7,
                       controller_id='phone_session_A', sequence=1)
 
     def test_normal_forward_schema_has_no_model_selected_speed_and_defaults_to_three_seconds(self):
@@ -629,28 +631,28 @@ class VoiceMotionTest(unittest.TestCase):
         self.assertNotIn('speed', move['inputSchema']['required'])
         reply, data = self.call_mcp(mcp, 'Duck.Forward')
         self.assertFalse(reply['isError'], reply)
-        self.assertEqual(self.c.twist, [.1, 0, 0])
+        self.assertEqual(self.c.twist, [.2, 0, 0])
         self.assertEqual(data['execution']['duration_s'], 3.)
         self.assertFalse(self.c.arm_pending)
 
-    def test_normal_forward_defaults_to_point_one_even_with_an_undeclared_speed(self):
+    def test_normal_forward_defaults_to_control_page_speed_even_with_an_undeclared_speed(self):
         mcp = self.mcp()
-        for speed in (.15, .4):
+        for speed in (.05, .4):
             reply, data = self.call_mcp(mcp, 'Duck.Forward', {'seconds': 2, 'speed': speed})
             self.assertFalse(reply['isError'], reply)
-            self.assertEqual(self.c.twist, [.1, 0, 0])
+            self.assertEqual(self.c.twist, [.2, 0, 0])
             self.assertEqual(data['execution']['duration_s'], 2.)
             self.access.cancel('test')
 
     def test_move_without_speed_uses_direction_default_and_explicit_slow_values_remain_exact(self):
         mcp = self.mcp()
-        for direction, expected in [('forward', [.1, 0, 0]), ('backward', [-.1, 0, 0]),
-                                    ('left', [0, .1, 0]), ('right', [0, -.1, 0])]:
+        for direction, expected in [('forward', [.2, 0, 0]), ('backward', [-.2, 0, 0]),
+                                    ('left', [0, .15, 0]), ('right', [0, -.15, 0])]:
             reply, _ = self.call_mcp(mcp, 'Duck.Move', {'direction': direction, 'seconds': 2})
             self.assertFalse(reply['isError'], reply)
             self.assertEqual(self.c.twist, expected)
             self.access.cancel('test')
-        for speed in (0, .05, .1, .15):
+        for speed in (0, .05, .1, .15, .2):
             reply, _ = self.call_mcp(mcp, 'Duck.Move', {'direction': 'forward', 'speed': speed, 'seconds': 2})
             self.assertFalse(reply['isError'], reply)
             self.assertEqual(self.c.twist, [speed, 0, 0])
@@ -668,9 +670,9 @@ class VoiceMotionTest(unittest.TestCase):
         self.assertFalse(self.c.arm_pending)
         self.assertEqual(self.c.mode, 'shadow')
 
-    def test_forward_fast_profile_is_point_fifteen_and_unknown_profiles_cannot_increase_speed(self):
+    def test_forward_profiles_match_control_page_and_unknown_profiles_are_rejected(self):
         mcp = self.mcp()
-        for pace, expected in [('normal', .1), ('fast', .15)]:
+        for pace, expected in [('normal', .2), ('fast', .2)]:
             reply, data = self.call_mcp(mcp, 'Duck.Forward', {'seconds': 2, 'pace': pace, 'speed': .4})
             self.assertFalse(reply['isError'], reply)
             self.assertEqual(self.c.twist, [expected, 0, 0])
@@ -680,11 +682,19 @@ class VoiceMotionTest(unittest.TestCase):
             self.assertTrue(reply['isError'])
             self.assertEqual(self.c.twist, [0, 0, 0])
 
-    def test_mcp_linear_cap_applies_to_roller_and_does_not_raise_the_requested_speed(self):
+    def test_mcp_roller_speeds_match_control_page_and_preserve_explicit_slow_speeds(self):
         self.access.start_action(kind='walking_mode', walking_mode='roller', session=101)
         mcp = self.mcp()
-        for speed in (.150001, .2, .4):
-            reply, _ = self.call_mcp(mcp, 'Duck.Move', {'direction': 'forward', 'speed': speed, 'seconds': 2})
+        reply, _ = self.call_mcp(mcp, 'Duck.Forward', {'seconds': 2})
+        self.assertFalse(reply['isError'], reply)
+        self.assertEqual(self.c.twist, [.4, 0, 0])
+        self.access.cancel('test')
+        reply, _ = self.call_mcp(mcp, 'Duck.Move', {'direction': 'backward', 'seconds': 2})
+        self.assertFalse(reply['isError'], reply)
+        self.assertEqual(self.c.twist, [-.4, 0, 0])
+        self.access.cancel('test')
+        for direction, speed in [('forward', .400001), ('left', .15), ('right', .15)]:
+            reply, _ = self.call_mcp(mcp, 'Duck.Move', {'direction': direction, 'speed': speed, 'seconds': 2})
             self.assertTrue(reply['isError'])
             self.assertEqual(self.c.twist, [0, 0, 0])
         reply, _ = self.call_mcp(mcp, 'Duck.Move', {'direction': 'forward', 'speed': .05, 'seconds': 2})
@@ -721,7 +731,7 @@ class VoiceMotionTest(unittest.TestCase):
         reply, data = self.call_mcp(self.mcp(), 'Duck.RemoteMove',
             {'direction': 'forward', 'speed': 50, 'seconds': .7, 'controller_id': 'phone-1234', 'sequence': 1})
         self.assertFalse(reply['isError'])
-        self.assertEqual(self.c.twist, [.075, 0, 0])
+        self.assertEqual(self.c.twist, [.1, 0, 0])
 
     def test_command_link_loss_during_remote_lease_cancels_velocity(self):
         self.access.remote_allowed = lambda: True
@@ -1813,9 +1823,12 @@ class VoiceMotionTest(unittest.TestCase):
         for twist in ([0, .1, 0], [0, 0, 1]):
             with self.assertRaisesRegex(ValueError, 'Roller'):
                 self.move(twist=twist)
+        self.assertEqual(self.move(kind='turn', twist=[0, 0, .45])['status'], 'accepted')
+        self.assertEqual(self.c.twist, [0, 0, .45])
+        self.access.cancel('test')
         self.access.remote_allowed = lambda: True
         self.move(twist=[0, 0, .5], remote=True, controller_id='phone-1234', sequence=1, duration=.7)
-        self.assertEqual(self.c.twist, [0, 0, .25])
+        self.assertEqual(self.c.twist, [0, 0, .45])
 
     def test_missing_tof_blocks_only_forward_not_reverse_turn_or_head(self):
         self.motion_status['obstacle_avoidance'] = dict(enabled=True, forward_ready=False,
@@ -2056,6 +2069,30 @@ class VoiceMotionTest(unittest.TestCase):
         self.access.heartbeat(102)
         self.access.start_action(kind='move', twist=[.05, 0, 0], session=102)
         self.assertEqual(self.c.twist, [.05, 0, 0])
+
+    def test_voice_twist_ramps_like_control_page_and_stops_immediately(self):
+        from controller import VOICE_TWIST_KEEP
+        timer = SimpleNamespace(monotonic=lambda: self.now)
+        with patch.dict(fixture.ns, time=timer), patch('motion_access.time', timer):
+            self.c.rx_time = self.now
+            self.c.walk_policy.infer.reset_mock()
+            self.access.start_action(kind='move', direction='forward', duration=2, session=101)
+            self.assertEqual(self.c.twist, [.2, 0., 0.])
+            self.c.step()
+            first = self.c.walk_policy.infer.call_args.args[4][0]
+            self.assertAlmostEqual(first, (1. - VOICE_TWIST_KEEP) * .2, places=6)
+            for _ in range(4):
+                self.now += .02
+                self.c.rx_time = self.now
+                self.c.feedback.sample_us += 20000
+                self.c.feedback.imu_us = self.c.feedback.sample_us
+                self.c.step()
+            fifth = self.c.walk_policy.infer.call_args.args[4][0]
+            self.assertGreater(fifth, first)
+            self.assertAlmostEqual(fifth, (1. - VOICE_TWIST_KEEP ** 5) * .2, places=6)
+            self.access.start_action(kind='stop', session=101)
+            self.c.step()
+            self.assertEqual(self.c.walk_policy.infer.call_args.args[4], [0., 0., 0.])
 
 
 if __name__ == '__main__':

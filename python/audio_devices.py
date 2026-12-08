@@ -200,6 +200,11 @@ class Volume:
             return value
 
     @property
+    def level(self):
+        with self.lock:
+            return self.value
+
+    @property
     def software_gain(self):
         with self.lock:
             if self.value == 0:
@@ -211,14 +216,37 @@ class Volume:
         return pcm if volume == 100 else scale_pcm(pcm, volume)
 
 
-def aec_playback_transform(volume, headroom_db, active):
+def aec_playback_transform(volume, headroom_db, active, *, knee_volume=None):
     """Reserve speaker headroom only during real full-duplex AEC capture.
 
     Combine attenuation with the existing volume/boost before PCM saturation.
     Attenuating already clipped boosted samples would preserve the distortion.
+    When knee_volume is set, volumes <= knee_volume keep 0 dB attenuation and
+    volumes above knee_volume ramp linearly in dB up to headroom_db at 100.
     Configuration validation and exponentiation stay outside the audio callback.
     """
     from voice_config import VoiceConfig
     VoiceConfig.validate({'aec_output_headroom_db': headroom_db})
-    attenuation = 10 ** (-headroom_db / 20)
-    return lambda pcm: volume.pcm(pcm, attenuation=attenuation if active() else 1.)
+    if knee_volume is not None and (isinstance(knee_volume, bool)
+            or not isinstance(knee_volume, (int, float)) or not 0 <= knee_volume < 100):
+        raise ValueError('knee_volume must be 0–99')
+    if knee_volume is None or headroom_db == 0:
+        attenuation = 10 ** (-headroom_db / 20)
+        return lambda pcm: volume.pcm(pcm, attenuation=attenuation if active() else 1.)
+    span = 100.0 - float(knee_volume)
+    table = tuple(
+        1.0 if v <= knee_volume else 10 ** (-(headroom_db * (v - knee_volume) / span) / 20.0)
+        for v in range(101)
+    )
+
+    def transform(pcm):
+        if not active():
+            return volume.pcm(pcm, attenuation=1.)
+        level = int(round(getattr(volume, 'level', getattr(volume, 'value', 100))))
+        if level < 0:
+            level = 0
+        elif level > 100:
+            level = 100
+        return volume.pcm(pcm, attenuation=table[level])
+
+    return transform

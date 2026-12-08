@@ -465,7 +465,7 @@ async def check(auto_interrupt, echo_available):
     app = Application(dict(enable_wakeword=True, enable_robot=False, enable_camera=False,
         enable_aec=auto_interrupt, ambient_sound={'enabled':False},
         provisioned_mqtt={'endpoint':'test'},
-        wakeword=dict(wakeword, interrupt_playback=True)))
+        wakeword=dict(wakeword, interrupt_playback=True, playback_threshold=.30)))
     app.start_chat = AsyncMock()
     offset = 100 if echo_available else 0
     aec = Mock(available=echo_available, sub_frame_size=160)
@@ -561,10 +561,12 @@ async def check(auto_interrupt, echo_available):
             await feed(75, 76)
             assert sent() == before_cue
             release_listen.set()
-            await until(lambda: app.state == 'listening' and not app.audio.wake_echo_cancel)
-            assert sent()[len(before_cue):] == [75 + offset, 76 + offset], sent()
+            await until(lambda: app.state == 'listening' and app._wake_buffer is None and not app.audio.wake_echo_cancel)
+            assert sent()[len(before_cue):] == ([75 + offset, 76 + offset] if auto_interrupt else [75, 76]), sent()
             await feed(77)
             await until(lambda: sent()[-1] == (177 if auto_interrupt else 77))
+            if echo_available and not auto_interrupt:
+                aec.process.assert_not_called()
             protocol.send_abort_speaking.assert_awaited_once()
             protocol.send_start_listening.assert_awaited_once()
             assert app.wakeword._thread is detector and detector.is_alive()
@@ -628,7 +630,7 @@ async def check():
                 try:
                     profile = app.config['wakeword']
                     assert profile['shared_capture'] is True
-                    assert profile.get('playback_threshold') == (.30 if model == 'xiaoya.onnx' else None)
+                    assert profile.get('playback_threshold') == (.50 if model == 'xiaoya.onnx' else None)
                     assert app._wake_word() == config.region_status()['wake_phrase'] == phrase
                     if model is None:
                         assert 'model_path' not in profile and 'input_scale' not in profile

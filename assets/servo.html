@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title data-zh="舵机设置 · XGO Duck">Servo setup · XGO Duck</title><link rel="icon" type="image/png" href="/xgo-favicon.png"><link rel="stylesheet" href="style.css?v=panel-nav"><link rel="stylesheet" href="servo.css?v=scan-help-entry">
+<title data-zh="舵机设置 · XGO Duck">Servo setup · XGO Duck</title><link rel="icon" type="image/png" href="/xgo-favicon.png"><link rel="stylesheet" href="style.css?v=panel-nav"><link rel="stylesheet" href="servo.css?v=raw-pos-readout">
 <link rel="stylesheet" href="/app-version.css"><script src="/app-version.js" defer></script>
 <link rel="stylesheet" href="hardware-check.css">
 <main class="page-servo">
@@ -54,10 +54,6 @@
         </div>
         <p class="hint" data-zh="扶稳小鸭，点「开始测试」，拖动滑条并对照关节图。左右以小鸭自身为准。">Support Duck, select Start test, then move the slider and compare the joint with the diagram. Left and right are from Duck’s perspective.</p>
         <p id="servo-test-status" class="hint" role="status" data-zh="测试范围最大为起始位置的 ±30°。">The test moves up to 30° in either direction.</p>
-        <details id="joint-pose-guide" hidden>
-          <summary data-zh="查看该关节的运动示意">View joint movement diagram</summary>
-          <img id="joint-pose-image" alt="" width="340" height="330">
-        </details>
       </div>
     </div>
     <div class="servo-controls">
@@ -65,15 +61,24 @@
         <h2 id="current-joint" aria-live="polite" data-zh="请选择舵机 ID">Select a servo ID</h2>
         <p id="selection-hint" class="hint" data-zh="从扫描结果或关节图选择。">Choose a scan result or a joint on the model.</p>
       </div>
-      <div class="joint-operation">
-        <h3 data-zh="ID 与中位">ID and midpoint</h3>
+      <div class="joint-operation" id="servo-midpoint">
+        <h3 data-zh="设置舵机 ID">Set servo ID</h3>
         <div class="servo-row">
           <label for="new-id" data-zh="新 ID">New ID</label>
           <input id="new-id" type="number" min="0" max="253" value="10" title="New ID" data-zh-title="新 ID" disabled>
           <button id="set-id" data-zh="修改 ID" aria-describedby="set-id-hint" disabled>Change ID</button>
-          <button id="reset-mid" data-zh="重置中位" disabled>Reset Mid</button>
         </div>
-        <p id="set-id-hint" class="hint" data-zh="先将舵机转到所需中位。改号会把当前位置设为中位，开启电压保护和 2 A 过流保护，并写入 KP=5、KD=10。">Position the servo at its intended midpoint first. Changing its ID sets the current position as its midpoint, enables voltage and 2 A overcurrent protection, and writes KP=5 and KD=10.</p>
+        <p id="set-id-hint" class="hint" data-zh="改号时会自动把当前位置设为中位，开启电压保护和 2 A 过流保护，并写入 KP=5、KD=10。">Changing the ID saves the current position as the midpoint, enables voltage and 2 A overcurrent protection, and writes KP=5 and KD=10.</p>
+        <details id="midpoint-settings">
+          <summary data-zh="单独设置中位">Set the midpoint separately</summary>
+          <p id="midpoint-hint" class="hint" data-zh="中位是舵机的 0° 位置。如果当前位置就是想要的零点，直接保存即可。想用其他位置作为零点时，再转动舵机。">The midpoint is the servo’s 0° position. If the servo is already at the desired zero, save its current position. To use a different zero, turn the servo to that position first.</p>
+          <button id="reset-mid" aria-describedby="midpoint-hint" data-zh="将当前位置设为中位" disabled>Set current position as midpoint</button>
+          <details id="joint-pose-guide" hidden>
+            <summary data-zh="查看这个关节的中位参考图">View the midpoint reference for this joint</summary>
+            <p id="joint-pose-instruction" class="hint"></p>
+            <img id="joint-pose-image" alt="" width="340" height="330">
+          </details>
+        </details>
       </div>
       <div class="joint-operation joint-gains">
         <h3>KP / KD</h3>
@@ -175,6 +180,6 @@
   <form method="dialog"><button autofocus data-zh="关闭大图">Close photo</button></form>
   <img width="1080" height="1919" alt="">
 </dialog>
-<script src="panel-language.js?v=panel-nav"></script><script src="servo-model.js?v=servo-cases"></script><script src="servo.js?v=scan-help-entry"></script>
+<script src="panel-language.js?v=panel-nav"></script><script src="servo-model.js?v=servo-cases"></script><script src="servo.js?v=raw-pos-readout"></script>
 <script src="hardware-check.js"></script>
 </html>

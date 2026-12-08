@@ -26,7 +26,12 @@ class Policy:
 
     @property
     def default_deg(self):
-        return self.action_to_deg(np.zeros(ACTION_DIM, dtype=np.float32))
+        key = self.home_deg.tobytes()
+        cached = getattr(self, '_default_deg_cache', None)
+        if cached is None or cached[0] != key:
+            cached = (key, tuple(self.action_to_deg(np.zeros(ACTION_DIM, dtype=np.float32))))
+            self._default_deg_cache = cached
+        return list(cached[1])
 
     def unload(self):
         self.session = None

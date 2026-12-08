@@ -85,9 +85,16 @@ constexpr unsigned SETUP_READ_ATTEMPTS=10;
 bool pingServo(uint8_t){return true;}
 uint8_t positionAlarm=0;
 bool positionAvailable=true;
+uint16_t rawPresentPos=2048;
 bool readServoPresent(uint8_t,uint16_t &p,bool requireNoAlarm=false,unsigned attempts=1){
  if(requireNoAlarm)assert(attempts==SETUP_READ_ATTEMPTS);
- p=2048;return positionAvailable && (!requireNoAlarm || positionAlarm==0);
+ if(!positionAvailable || rawPresentPos>POS_MAX) return false;
+ p=rawPresentPos;return !requireNoAlarm || positionAlarm==0;
+}
+bool readServoPresentRaw(uint8_t,uint16_t &p,unsigned attempts=1){
+ assert(attempts==SETUP_READ_ATTEMPTS);
+ if(!positionAvailable) return false;
+ p=rawPresentPos;return true;
 }
 bool readServoTorque(uint8_t id,uint8_t &torque){
  assert(id==33);
@@ -189,7 +196,18 @@ int main(){
  receive(test);assert(servoPending);
  applyServoOp(test, false);assert(!lastReply.ok&&testTorque.empty());
  p.op=SERVO_ENTER;applyServoOp(p, false);
- positionAvailable=false;applyServoOp(test,false);assert(!lastReply.ok&&testTorque.empty()&&testGoals.empty());
+ ServoPacket readOp={};readOp.op=SERVO_READ;readOp.targetId=33;
+ applyServoOp(readOp,false);
+ assert(lastReply.ok&&lastReply.posUnavailable==0&&lastReply.rawPos==2048&&lastReply.kp==savedKp&&lastReply.kd==savedKd);
+ rawPresentPos=0x8064;
+ applyServoOp(readOp,false);
+ assert(lastReply.ok&&lastReply.posUnavailable==0&&lastReply.rawPos==0x8064&&lastReply.kp==savedKp&&lastReply.kd==savedKd);
+ applyServoOp(test,false);assert(!lastReply.ok&&testTorque.empty()&&testGoals.empty());
+ rawPresentPos=2048;
+ positionAvailable=false;
+ applyServoOp(readOp,false);
+ assert(lastReply.ok&&lastReply.posUnavailable==1&&lastReply.rawPos==0&&lastReply.kp==savedKp&&lastReply.kd==savedKd);
+ applyServoOp(test,false);assert(!lastReply.ok&&testTorque.empty()&&testGoals.empty());
  positionAvailable=true;
  positionAlarm=0x24;applyServoOp(test, false);assert(!lastReply.ok&&testTorque.empty()&&testGoals.empty());
  positionAlarm=0;
@@ -341,6 +359,21 @@ int main(){
             self.assertEqual(compiled.returncode,0,compiled.stderr)
             run=subprocess.run([str(path/'test')],capture_output=True,text=True,timeout=5)
             self.assertEqual(run.returncode,0,run.stderr)
+
+    def test_wire_decodes_servo_read_out_of_range_and_unavailable_positions(self):
+        import sys
+        sys.path.insert(0, str(ROOT / 'python'))
+        import wire
+        out_of_range = wire.decode_servo_reply(
+            wire.SERVO_REPLY.pack(b'DQS3', wire.SERVO_READ, 31, 1, 0, 0x8064, 2048, 5, 10)
+        )
+        self.assertEqual(out_of_range['raw_pos'], 0x8064)
+        self.assertEqual((out_of_range['kp'], out_of_range['kd']), (5, 10))
+        unavailable = wire.decode_servo_reply(
+            wire.SERVO_REPLY.pack(b'DQS3', wire.SERVO_READ, 31, 1, 1, 0, 2048, 5, 10)
+        )
+        self.assertIsNone(unavailable['raw_pos'])
+        self.assertEqual((unavailable['kp'], unavailable['kd']), (5, 10))
 
 
 if __name__=='__main__':unittest.main()

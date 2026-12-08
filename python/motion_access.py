@@ -13,9 +13,9 @@ from motion_feedback import (LEG_IDS, HEAD_IDS, MOUTH_ID, SERVO_IDS,
                              feedback_ready, feedback_problem)
 
 VOICE_TWIST_LIMITS = (.4, .3, 1.)  # Absolute ceiling; ordinary walking has tighter vx limits.
-WALK_VX_LIMITS = (-.18, .2)
-REMOTE_TWIST_LIMITS = (.15, .1, 1.)
-COCKPIT_TWIST_LIMITS = (.15, .3, 1.)
+WALK_VX_LIMITS = (-.2, .2)
+REMOTE_TWIST_LIMITS = (.2, .3, 1.)
+COCKPIT_TWIST_LIMITS = (.2, .3, 1.)
 COCKPIT_LEASE_S = .4
 CALIBRATION_POSE_LEASE_S = 2.
 COCKPIT_ACTIONS = ('stand', 'sit', 'pick', 'roulade', 'left_kick', 'right_kick')
@@ -92,6 +92,8 @@ class MotionAccess:
     def _stop_gamepad_travel(self):
         if self.gamepad and self.gamepad.enabled:
             self.gamepad.wait_for_neutral = True
+            if hasattr(self.gamepad, 'reset_motion'):
+                self.gamepad.reset_motion()
             if self.controller.input_source == 'gamepad':
                 self._zero_twist()
 
@@ -312,6 +314,19 @@ class MotionAccess:
             self.cancel('manual walking-model takeover')
             return result
 
+    def gamepad_action(self, kind):
+        with self.lock:
+            self.speech_mouth.override('gamepad action owns mouth')
+            self._retire_remote_directions()
+            if kind == 'off':
+                self._release_cockpit()
+                self.cancel('gamepad takeover')
+            elif kind in ('walk_mode', 'hold', 'roller'):
+                self._release_cockpit()
+                self.cancel('gamepad takeover', keep_arm=True)
+            else:
+                self._manual_action_started()
+
     def _release_cockpit(self):
         c = self.controller
         if c.input_source == 'cockpit':
@@ -515,9 +530,36 @@ class MotionAccess:
             if remote and duration > 1:
                 raise ValueError('remote lease must be at most one second')
             payload = {'twist': [0., 0., 0.]}
+            roller = getattr(self.controller, 'roller_mode', False) is True
+            direction = values.get('direction')
+            if kind == 'move' and 'twist' not in values and direction is not None:
+                directions = {'forward': (1., 0.), 'backward': (-1., 0.), 'left': (0., 1.), 'right': (0., -1.)}
+                if direction not in directions:
+                    raise ValueError('invalid direction')
+                if roller and direction in ('left', 'right'):
+                    raise ValueError('Roller 模式不支持侧移，请用 Turn 转向。')
+                dx, dy = directions[direction]
+                pace = values.get('pace')
+                speed = values.get('speed')
+                max_speed = (.4 if roller else .2) if dx else .3
+                default_speed = (.4 if roller else .2) if dx else .15
+                if pace is not None:
+                    if not isinstance(pace, str) or pace not in ('normal', 'fast'):
+                        raise ValueError('pace must be normal or fast')
+                    speed = default_speed
+                elif speed is None:
+                    speed = default_speed
+                else:
+                    if isinstance(speed, bool) or not isinstance(speed, (int, float)):
+                        raise ValueError('speed must be numeric')
+                    speed = float(speed)
+                    if not math.isfinite(speed) or not 0. <= speed <= max_speed:
+                        raise ValueError(f'speed must be 0–{max_speed:g} m/s for {direction}')
+                values = dict(values, twist=[dx * speed, dy * speed, 0.])
             if kind in ('move', 'turn', 'head'):
+                remote_limits = (.4, .3, 1.) if roller else REMOTE_TWIST_LIMITS
                 key, limits = (('head', [.5] * 4) if kind == 'head' else
-                               ('twist', REMOTE_TWIST_LIMITS if remote else VOICE_TWIST_LIMITS))
+                               ('twist', remote_limits if remote else VOICE_TWIST_LIMITS))
                 v = values.get(key)
                 if not isinstance(v, (list, tuple)) or len(v) != len(limits) or any(isinstance(x, bool) for x in v):
                     raise ValueError('wrong command dimension')
@@ -527,17 +569,16 @@ class MotionAccess:
                 if any(x is not None and (not math.isfinite(x) or abs(x) > limit)
                        for x, limit in zip(v, limits)):
                     raise ValueError('voice command exceeds bounds')
-                if (key == 'twist' and getattr(self.controller, 'roller_mode', False) is not True
-                        and not WALK_VX_LIMITS[0] <= v[0] <= WALK_VX_LIMITS[1]):
-                    raise ValueError('walking vx must be between -0.18 and 0.2')
+                if key == 'twist' and not roller and not WALK_VX_LIMITS[0] <= v[0] <= WALK_VX_LIMITS[1]:
+                    raise ValueError('walking vx must be between -0.2 and 0.2')
                 payload[key] = v
-                if key == 'twist' and getattr(self.controller, 'roller_mode', False) is True:
+                if key == 'twist' and roller:
                     if v[1]:
                         raise ValueError('Roller 模式不支持侧移，请用 Turn 转向。')
                     if remote:
-                        v[2] = max(-.25, min(.25, v[2]))
-                    elif abs(v[2]) > .25:
-                        raise ValueError('Roller 模式转向范围为 ±0.25 rad/s。')
+                        v[2] = max(-ROLLER_YAW_LIMIT, min(ROLLER_YAW_LIMIT, v[2]))
+                    elif abs(v[2]) > ROLLER_YAW_LIMIT:
+                        raise ValueError(f'Roller 模式转向范围为 ±{ROLLER_YAW_LIMIT:g} rad/s。')
             elif kind == 'mouth':
                 mouth = values.get('mouth')
                 if isinstance(mouth, bool) or not isinstance(mouth, (int, float)) or not 0 <= mouth <= 30:
@@ -649,9 +690,6 @@ class MotionAccess:
         c._require_battery()
         status = c.status()
         kind = job['kind']
-        stall = (status.get('stall_recovery') or {}).get('phase')
-        if stall == 'retreat' or (stall == 'disarmed' and (kind != 'stand' or queued)):
-            raise ValueError(status.get('last_error') or '请扶稳小鸭并重新点击站起。')
         required_ids = self._required_ids(kind, payload)
         self._require_feedback(status, required_ids=required_ids, resume_hold=kind == 'stand')
         avoidance = status.get('obstacle_avoidance') or {}
@@ -932,10 +970,16 @@ class MotionAccess:
         else:
             self.speech_mouth.tick(status)
 
+    def _lease_status(self):
+        c = self.controller
+        if 'status' not in getattr(c, '__dict__', ()) and hasattr(c, 'lease_status'):
+            return c.lease_status()
+        return c.status()
+
     def tick_speech(self):
         with self.lock:
             if self.speech_mouth.deadline:
-                self._tick_speech_locked(self.controller.status())
+                self._tick_speech_locked(self._lease_status())
 
     @staticmethod
     def _model_active(status, kind):
@@ -973,7 +1017,7 @@ class MotionAccess:
                     self.calibration_pose_deadline = None
                 elif self.clock() >= self.calibration_pose_deadline:
                     self.web_mode('shadow')
-            status = self.controller.status()
+            status = self._lease_status()
             if status.get('imu_ok') is False:
                 self._retire_remote_directions()
             self._interrupt_obstructed_forward(status)

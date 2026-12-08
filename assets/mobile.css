@@ -123,6 +123,10 @@ button:focus-visible, a:focus-visible {outline: 2px solid var(--mint); outline-o
 .chip i {width: 6px; height: 6px; border-radius: 50%; background: #aab6ba}
 .chip.online i {background: var(--mint); box-shadow: 0 0 10px #8be6b680}
 #batteryVoltage.low-voltage {background: #3b1d27; border-color: #c17881; color: #ffc1c5}
+#padControl {background: #173c37; border-color: var(--mint); color: #d9fff0; font-weight: 700}
+#padControl:hover:not(:disabled) {background: #1f4f48}
+#padControl[aria-checked="true"] {background: #4e1f27; border-color: #d55560; color: #ffe3e6}
+#padControl[aria-checked="true"]:hover:not(:disabled) {background: #662732}
 #controlPageLink { background: var(--mint); border-color: var(--mint); color: #10231c; font-weight: 700; text-decoration: none; }
 #controlPageLink:hover, #controlPageLink:focus-visible { text-decoration: underline; }
 .icon-button, .language-button, .fullscreen-button {
@@ -448,7 +452,7 @@ iframe {width: 100%; min-height: 0; flex: 1; border: 0; background: #0b121a}
   .compact-cockpit .tof-shortcut strong {margin-inline-start: 2px}
 }
 .compact-cockpit [data-hud-choice=sticks] small:not(.compact-only) {display: none}
-.compact-cockpit[data-hud=sticks] .top :is(.brand, #padLink, #openBinding, #batteryVoltage, #settings, #language, #openDepth, #openDeviceTools, #fullLabel) {display: none}
+.compact-cockpit[data-hud=sticks] .top :is(.brand, #padLink, #padControl, #openBinding, #batteryVoltage, #settings, #language, #openDepth, #openDeviceTools, #fullLabel) {display: none}
 .compact-cockpit[data-hud=sticks] .status-row {order: 0; flex: 1 0 auto}
 .compact-cockpit[data-hud=sticks] .top-actions {order: 1; margin: 0}
 .compact-cockpit[data-hud=sticks] .device-controls {order: 2; flex-basis: auto; gap: 5px}

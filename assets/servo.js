@@ -87,9 +87,16 @@ async function api(path,body,signal){
   return r.json();
 }
 function show(label){setText('message',label);}
+function formatReadPosition(rawPos){
+  if(rawPos===null)return ()=>'—';
+  if(rawPos<=4095)return ()=>String(rawPos);
+  const signed=(rawPos&0x8000)?(rawPos&0x7fff?-(rawPos&0x7fff):'-0'):rawPos;
+  return ()=>t(`${signed} (out of 0–4095)`,`${signed}（超出 0–4095）`);
+}
 function clearReadout(){
   $('read-id').textContent=selectedId ?? '—';
-  $('read-position').textContent='—';
+  setText('read-position',()=>'—');
+  delete $('read-position').dataset.state;
   ['saved-kp','saved-kd','runtime-kp','runtime-kd'].forEach(id=>$(id).textContent='—');
   setText('gains-status',()=>t('Select a servo to read both values.','请选择舵机，读取保存值和运行值。'));
   delete $('gains-status').dataset.state;
@@ -101,13 +108,18 @@ async function readParameters(id,written=false){
   for(const [action,source,op] of [['read','saved',6],['read_runtime_gains','runtime',12]]){
     try{
       const r=await api('servo',{action,target_id:id});
+      const validRawPos=r.raw_pos===null||(Number.isInteger(r.raw_pos)&&r.raw_pos>=0&&r.raw_pos<=65535);
       if(r.ok!==true||r.op!==op||r.target_id!==id||
         ![r.kp,r.kd].every(v=>Number.isInteger(v)&&v>=0&&v<=255)||
-        (source==='saved'&&!Number.isInteger(r.raw_pos)))throw new Error('Invalid gain reply');
+        (source==='saved'&&!validRawPos))throw new Error('Invalid gain reply');
       values[source]=r;
       $(source+'-kp').textContent=r.kp;
       $(source+'-kd').textContent=r.kd;
-      if(source==='saved')$('read-position').textContent=r.raw_pos;
+      if(source==='saved'){
+        if(r.raw_pos!==null&&r.raw_pos>4095)$('read-position').dataset.state='out-of-range';
+        else delete $('read-position').dataset.state;
+        setText('read-position',formatReadPosition(r.raw_pos));
+      }
     }catch(e){
       errors.push(()=>{
         const label=source==='saved'?t('Saved read failed: ','读取保存值失败。'):t('Runtime read failed: ','读取运行值失败。');
@@ -239,7 +251,7 @@ async function send(action,extra={}){
     clearReadout();
     await enter();
     show(()=>{
-      const label=action==='reset_mid'?t('Reset Mid','重置中位'):action==='set_gains'?t('Set KpKd','写入 KP/KD'):t('Read','读取参数');
+      const label=action==='reset_mid'?t('Setting current position as midpoint','正在将当前位置设为中位'):action==='set_gains'?t('Set KpKd','写入 KP/KD'):t('Read','读取参数');
       if(action==='set_id'&&id===extra.new_id)return t(`Applying settings to ID ${id}…`,`正在为 ID ${id} 应用设置…`);
       return action==='set_id'?t(`Changing ID ${id} to ${extra.new_id}…`,`正在将 ID ${id} 改为 ${extra.new_id}…`):`ID ${id} · ${label}…`;
     });
@@ -249,7 +261,7 @@ async function send(action,extra={}){
     }
     const result=await api('servo',{action,target_id:id,...extra});
     if(action==='reset_mid'){
-      show(()=>`ID ${id} · ${t('Mid reset sent. Servo remains unloaded.','已发送中位重置指令，舵机保持卸力。')}`);
+      show(()=>`ID ${id} · ${t('Midpoint command sent for the current position. Torque remains off.','已发送将当前位置设为中位的指令，舵机保持卸力。')}`);
     }else if(action==='set_id'){
       rescanAfterIdChange();
       const p=result.protection, g=result.gains;
@@ -263,7 +275,7 @@ async function send(action,extra={}){
         ? t(`Servo ID remains ${id}. `,`舵机 ID 保持为 ${id}。`)
         : t(`Servo ID changed from ${id} to ${extra.new_id}. `,`舵机 ID 已从 ${id} 改为 ${extra.new_id}。`);
       show(()=>idLabel()+
-        (protectedAt2A ? t('Midpoint set. Voltage and 2 A overcurrent protection verified.','中位已设置，电压保护和 2 A 过流保护已开启。')
+        (protectedAt2A ? t('Current position set as midpoint. Voltage and 2 A overcurrent protection verified.','当前位置已设为中位，电压保护和 2 A 过流保护已开启。')
           : t('ID verified. Protection settings are unconfirmed.','ID 已验证。保护设置尚未确认。'))+
         (gainsVerified ? t(' Saved and runtime gains both read KP=5, KD=10.','已读回保存值和运行值，均为 KP=5、KD=10。')
           : ' '+checkGainsHint(extra.new_id)));
@@ -522,6 +534,7 @@ function updatePoseImage() {
   const image = $('joint-pose-image');
   const src = joint.image_version ? `${joint.image}?v=${joint.image_version}` : joint.image;
   if (image.getAttribute('src') !== src) image.src = src;
+  $('joint-pose-instruction').textContent = t(joint.pose.en,joint.pose.zh);
   image.alt = jointName(selectedId,joint) + ' · ' + t(joint.pose.en,joint.pose.zh);
 }
 $('joint-pose-guide').addEventListener('toggle',updatePoseImage);

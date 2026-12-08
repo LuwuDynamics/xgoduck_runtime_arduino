@@ -88,6 +88,13 @@
     return t(messages.get(text) || fallback);
   }
 
+  function syncParent(nextState) {
+    if (window.parent === window || !nextState) return;
+    try {
+      window.parent.postMessage({type: 'duck-gamepad-state', state: nextState}, location.origin);
+    } catch {}
+  }
+
   async function act(action, data = {}) {
     if (busy || !state || connectionError) return;
     busy = action;
@@ -100,8 +107,12 @@
         body: JSON.stringify(data), signal: AbortSignal.timeout(12000)
       });
       const body = await response.json();
-      if (response.ok) state = body;
-      else actionError = {message: body.error, fallback: action === 'usb' ? 'gamepadUSBSwitchFailed' : 'gamepadRequestFailed'};
+      if (response.ok) {
+        state = body;
+        syncParent(state);
+      } else {
+        actionError = {message: body.error, fallback: action === 'usb' ? 'gamepadUSBSwitchFailed' : 'gamepadRequestFailed'};
+      }
     } catch {
       actionError = {fallback:'connectionFailed'};
     } finally {
@@ -288,7 +299,10 @@
       const next = response.ok ? await response.json() : null;
       if (current !== revision || busy) return;
       connectionError = next ? '' : response.status === 404 ? 'gamepadRestart' : 'gamepadRetrying';
-      if (next) state = next;
+      if (next) {
+        state = next;
+        syncParent(state);
+      }
       render();
     } catch {
       if (current === revision && !busy) {

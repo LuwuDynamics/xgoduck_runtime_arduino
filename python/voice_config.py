@@ -9,13 +9,13 @@ from app_paths import DATA
 
 CONFIG_PATH = DATA / 'voice_config.json'
 WAKE_MODELS = Path(__file__).with_name('models')
-DEFAULTS = dict(enabled=True, language='cn', enable_wakeword=True, enable_aec=False,
+DEFAULTS = dict(enabled=True, language='cn', enable_wakeword=True, enable_aec=True,
                 input_device=None, output_device=None,
                 voice_motion_enabled=False,  # Legacy setting kept for downgrade compatibility.
                 volume=60, enable_camera=True, ota_url='', camera_device=None, remote_motion_enabled=False,
                 cloud_region=None, input_auto_gain=None, input_gain_db=0, output_gain_db=0,
                 tts_mouth_enabled=True, input_channel_mode='auto', input_sample_rate=None,
-                aec_output_headroom_db=0)
+                aec_output_headroom_db=12)
 
 
 def wake_profile(config):
@@ -31,7 +31,7 @@ def wake_profile(config):
     profile = dict(shared_capture=True, model_path=str(WAKE_MODELS / model),
                    threshold=.50, input_scale=1., stride_duration=.08, cooldown_sec=2.)
     if model == 'xiaoya.onnx':
-        profile['playback_threshold'] = .30
+        profile['playback_threshold'] = .50
     return phrase, profile
 
 

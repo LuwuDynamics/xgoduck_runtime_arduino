@@ -73,6 +73,23 @@ class ImuCalibrationTest(unittest.TestCase):
         record = estimate(rows)
         self.assertEqual(record['gyro_zero_dps'], bias)
 
+    def test_wire_decodes_dqs2_v3_8g_and_legacy_2g_scales(self):
+        import wire
+        zeros = [0.] * 45
+        raw_v2 = wire.STATE.pack(b'DQS2', 2, 1, wire.ALL_MASK, 1, 10000, 10000, 0, 0, 10000, 500, 0, 0, 0,
+                                 0, 0, -16384, 32, -64, 96, *zeros)
+        raw_v3 = wire.STATE.pack(b'DQS2', 3, 1, wire.ALL_MASK, 2, 20000, 20000, 0, 0, 10000, 500, 0, 0, 0,
+                                 0, 0, -4096, 32, -64, 96, *zeros)
+        fb2 = wire.decode_state(raw_v2)
+        fb3 = wire.decode_state(raw_v3)
+        self.assertAlmostEqual(fb2.acc[2], -9.8)
+        self.assertAlmostEqual(fb3.acc[2], -9.8)
+        self.assertEqual(fb3.gyro, (1.0, -2.0, 3.0))
+        bad = wire.STATE.pack(b'DQS2', 4, 1, wire.ALL_MASK, 3, 30000, 30000, 0, 0, 10000, 500, 0, 0, 0,
+                              0, 0, -4096, 0, 0, 0, *zeros)
+        with self.assertRaisesRegex(ValueError, 'invalid state ABI'):
+            wire.decode_state(bad)
+
     def test_rotating_board_reports_movement_before_gyro_offset(self):
         rows = [(stamp, acc, [150. + (i % 2) * 20., 0., 0.])
                 for i, (stamp, acc, _) in enumerate(samples()[:151])]

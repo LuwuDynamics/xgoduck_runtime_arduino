@@ -1,3 +1,4 @@
+import json
 import threading
 import sys
 import os
@@ -13,7 +14,7 @@ from usb_startup import verify_usb_ready
 # opening Bridge without changing a manual selection on App restart.
 verify_usb_ready()
 
-from fastapi import HTTPException, Request
+from fastapi import HTTPException, Request, Response
 from arduino.app_utils import App
 from arduino.app_bricks.web_ui import WebUI
 from arduino.router_bridge import Bridge, DEFAULT_ADDRESS
@@ -35,9 +36,25 @@ from forward_avoidance import ForwardAvoidance
 
 # Bound GIL handoff latency between the 100 Hz receiver, policy and WebUI.
 sys.setswitchinterval(0.001)
+available_cpus = None
+try:
+    available_cpus = sorted(os.sched_getaffinity(0))
+    if len(available_cpus) >= 2:
+        # Keep WebUI, Bridge, IPC and lease threads off core 0 (dedicated to policy50)
+        # and off cores 2..3 (used by voice_process).
+        os.sched_setaffinity(0, {available_cpus[1]})
+except (AttributeError, OSError):
+    pass
 bridge = Bridge(os.environ.get('APP_SOCKET', DEFAULT_ADDRESS))
 controller = Controller(bridge)
+if available_cpus and len(available_cpus) >= 2:
+    controller._policy_cpu = available_cpus[0]
 controller.servo_feedback_log = ServoFeedbackLog(DATA / 'servo-feedback.log')
+try:
+    from roulade_recorder import RouladeRecorder
+    controller.roulade_recorder = RouladeRecorder(DATA / 'roulade-rec')
+except Exception as exc:  # recorder is diagnostics only; never block startup
+    print(f'[roulade_recorder] disabled: {exc}', flush=True)
 voice_config = VoiceConfig()
 access = MotionAccess(controller, remote_allowed=lambda: voice_config.get()['remote_motion_enabled'])
 token = secrets.token_urlsafe(32)
@@ -68,12 +85,13 @@ voice_port = int(os.environ.get('DUCK_VOICE_PORT', 9530))
 media_port = int(os.environ.get('DUCK_MEDIA_PORT', 9528))
 ipc = JsonServer(motion_port, token, voice_dispatch)
 voice = VoiceSupervisor(token, motion_port=motion_port, voice_port=voice_port,
-                        on_exit=lambda: access.heartbeat(None))
+                        on_exit=lambda: access.heartbeat(None),
+                        available_cpus=available_cpus)
 os.environ['DUCK_MEDIA_URL'] = f'http://127.0.0.1:{media_port}'
 
-def play_battery_warning():
+def play_battery_warning(reminder=False):
     try:
-        request(voice_port, token, '/battery-warning', {}, timeout=BATTERY_WARNING_TIMEOUT_S)
+        request(voice_port, token, '/battery-warning', {'reminder': reminder}, timeout=BATTERY_WARNING_TIMEOUT_S)
     except (OSError, ValueError) as exc:
         print(f'[battery] Warning audio unavailable: {exc}', flush=True)
 
@@ -81,7 +99,10 @@ controller.battery_warning = play_battery_warning
 ui = WebUI(port=9527, cors_origins='')
 register_media(ui)
 gamepad_control = register_gamepad(
-    ui, controller, play_sound=lambda kind: request(voice_port, token, '/duck-call', {'kind': kind}, timeout=12))
+    ui, controller,
+    play_sound=lambda kind: request(voice_port, token, '/duck-call', {'kind': kind}, timeout=12),
+    on_action=access.gamepad_action,
+)
 access.gamepad = gamepad_control
 tof = ToFMonitor(retry=1.)
 avoidance = ForwardAvoidance(tof, settings_path=DATA / 'obstacle-avoidance.json')
@@ -104,8 +125,22 @@ def heading_hold(body: dict):
     try: return controller.set_heading_hold(body['enabled'])
     except (KeyError, ValueError) as exc: raise HTTPException(400, str(exc))
 
-def command(body: dict):
-    try: return access.web_command(**{k: v for k, v in body.items() if k != 'source'})
+def _json_default(value):
+    if hasattr(value, 'item'):
+        return value.item()
+    if hasattr(value, 'tolist'):
+        return value.tolist()
+    raise TypeError(f'Object of type {type(value).__name__} is not JSON serializable')
+
+def _json_response(data):
+    return Response(
+        content=json.dumps(data, ensure_ascii=False, allow_nan=False,
+                           separators=(',', ':'), default=_json_default).encode('utf-8'),
+        media_type='application/json',
+    )
+
+async def command(body: dict):
+    try: return _json_response(access.web_command(**{k: v for k, v in body.items() if k != 'source'}))
     except (TypeError, ValueError) as exc: raise HTTPException(400, str(exc))
 
 def require_cockpit(request: Request):
@@ -236,16 +271,20 @@ def servo_test(body: dict):
     except (KeyError, TypeError, ValueError) as exc:
         raise HTTPException(400, str(exc))
 
-def app_version():
-    try:
-        version = (ROOT / 'version.txt').read_text(encoding='utf-8').strip()
-    except (OSError, UnicodeError):
-        version = ''
-    return {'version': version or None}
+try:
+    _APP_VERSION = (ROOT / 'version.txt').read_text(encoding='utf-8').strip() or None
+except (OSError, UnicodeError):
+    _APP_VERSION = None
+
+async def app_version():
+    return _json_response({'version': _APP_VERSION})
+
+async def app_status():
+    return _json_response(controller.status())
 
 
 ui.expose_api('GET', '/api/version', app_version)
-ui.expose_api('GET', '/api/status', controller.status)
+ui.expose_api('GET', '/api/status', app_status)
 ui.expose_api('GET', '/api/tof/status', tof_status)
 ui.expose_api('POST', '/api/tof/avoidance', tof_avoidance)
 ui.expose_api('GET', '/api/voice/status', voice.status)

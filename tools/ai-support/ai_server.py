@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import signal
 import threading
+import time
 from gi.repository import GLib
 from server import Bluetooth, Handler, Server
 from usb_role import USBRole
@@ -17,9 +18,14 @@ from audio_caps import capture_devices
 from provisioning import wifi_device_status
 
 
+AUDIO_CACHE_TTL_S = 2.0
+
+
 class HardwareHandler(Handler):
     def do_GET(self):
-        if self.path == '/network':
+        if self.path == '/input':
+            self.respond(200, {'input': self.server.manager.input_snapshot()})
+        elif self.path == '/network':
             self.respond(200, wifi_device_status())
         elif self.path == '/serial-number':
             # The cockpit proxies /status, so keep the serial on a separate
@@ -34,6 +40,9 @@ class Hardware:
         self.setup = SetupManager(identity, app_root=app_root)
         self.usb = USBRole()
         self.startup_usb = StartupUSB(self.usb)
+        self._audio_lock = threading.Lock()
+        self._audio_cache_at = 0.0
+        self._audio_cache = []
         self.gamepad = None
         self.gamepad_error = ''
         # A failed Bluetooth controller must not take down USB/Wi-Fi recovery.
@@ -42,13 +51,31 @@ class Hardware:
         except Exception as exc:
             self.gamepad_error = type(exc).__name__
 
+    def _cached_audio_inputs(self):
+        now = time.monotonic()
+        with self._audio_lock:
+            if now - self._audio_cache_at < AUDIO_CACHE_TTL_S:
+                return [dict(item) for item in self._audio_cache]
+        devices = capture_devices()
+        with self._audio_lock:
+            self._audio_cache = devices
+            self._audio_cache_at = time.monotonic()
+            return [dict(item) for item in devices]
+
+    def input_snapshot(self):
+        if self.gamepad is None:
+            return dict(connected=False, devices=[])
+        if hasattr(self.gamepad, 'input_snapshot'):
+            return self.gamepad.input_snapshot()
+        return self.gamepad.snapshot()['input']
+
     def snapshot(self):
         if self.gamepad is not None:
             data = self.gamepad.snapshot()
         else:
             data = dict(bluetooth=dict(available=False, devices=[], error=self.gamepad_error),
                         input=dict(connected=False, devices=[]), usb=self.usb.status())
-        return dict(data, provisioning=self.setup.snapshot(), audio_inputs=capture_devices())
+        return dict(data, provisioning=self.setup.snapshot(), audio_inputs=self._cached_audio_inputs())
 
     def dispatch(self, action, body):
         if action == 'provision':

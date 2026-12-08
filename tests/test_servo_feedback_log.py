@@ -184,6 +184,48 @@ class ServoFeedbackLogTest(unittest.TestCase):
         self.assertEqual(rows[1]['history_by_id']['21'][-1], [0., 2, 75., 31., 2., 0x24, 'ok_with_alarm'])
         self.assertEqual(rows[-1]['alarm_codes'], {})
 
+    def encoder_frame(self, seq, code, index=0, missing=0):
+        errors = bytearray(15)
+        errors[index] = code
+        self.frame(seq, missing, v2=True, detail=wire.STATE_REPLY_DETAIL.pack(0, 0, errors))
+        return self.controller.status()['servo_encoder_alarms']
+
+    def test_encoder_episodes_are_per_id_and_expire(self):
+        self.addCleanup(self.log.close)
+        self.assertEqual(self.encoder_frame(1, 2)['10'], dict(active=True, level='brief'))
+        self.assertFalse(self.encoder_frame(2, 0)['10']['active'])
+        self.now += 1
+        self.encoder_frame(3, 2, index=1)
+        self.assertEqual(self.encoder_frame(4, 2)['10']['level'], 'brief')
+        self.encoder_frame(5, 0)
+        self.now += 1
+        alarms = self.encoder_frame(6, 10)
+        self.assertEqual(alarms['10']['level'], 'repeated')
+        self.assertEqual(alarms['11']['level'], 'brief')
+        self.encoder_frame(7, 0)
+        self.now += 2.1
+        self.assertEqual(self.controller.status()['servo_encoder_alarms']['10'], dict(active=False, level='brief'))
+        self.now += 3
+        self.assertEqual(self.controller.status()['servo_encoder_alarms'], {})
+        self.now += 6
+        self.assertEqual(self.encoder_frame(8, 2)['10']['level'], 'brief')
+        self.encoder_frame(1, 0)
+        self.assertEqual(self.controller.status()['servo_encoder_alarms'], {})
+
+    def test_encoder_persistence_requires_fresh_samples(self):
+        self.addCleanup(self.log.close)
+        self.encoder_frame(1, 2)
+        self.now += 1.1
+        self.assertEqual(self.controller.status()['servo_encoder_alarms']['10'], dict(active=False, level='brief'))
+        self.encoder_frame(2, 0, missing=1)
+        for seq in range(3, 14):
+            self.now += .1
+            alarms = self.encoder_frame(seq, 2)
+            if seq < 13:
+                self.assertEqual(alarms['10']['level'], 'brief')
+        self.now += .1
+        self.assertEqual(self.encoder_frame(14, 2)['10']['level'], 'persistent')
+
     def test_out_of_range_position_is_missing_and_distinct_from_timeout(self):
         bit = 1 << 6
         detail = wire.STATE_REPLY_DETAIL.pack(0, 0, bytes(15)) + wire.POSITION_FAULTS.pack(bit)

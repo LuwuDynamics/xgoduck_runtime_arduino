@@ -104,22 +104,27 @@ def decode_state(data):
         raise ValueError('incomplete state')
     x = STATE.unpack_from(data)
     checksum = length = invalid_position = 0
+    acc_lsb_per_g = 16384
     if x[:2] == (b'DQS1', 1) and len(data) == STATE.size:
         errors = None
-    elif x[:2] == (b'DQS2', 2) and len(data) == STATE.size and x[3] == ALL_MASK:
+    elif x[:2] in ((b'DQS2', 2), (b'DQS2', 3)) and len(data) == STATE.size and x[3] == ALL_MASK:
         errors = NO_SERVO_ERRORS
-    elif x[:2] == (b'DQS2', 2) and len(data) - STATE.size in (
+        if x[1] == 3:
+            acc_lsb_per_g = 4096
+    elif x[:2] in ((b'DQS2', 2), (b'DQS2', 3)) and len(data) - STATE.size in (
             STATE_REPLY_DETAIL.size, STATE_REPLY_DETAIL.size + POSITION_FAULTS.size):
         checksum, length, errors = STATE_REPLY_DETAIL.unpack_from(data, STATE.size)
         if len(data) > STATE.size + STATE_REPLY_DETAIL.size:
             invalid_position, = POSITION_FAULTS.unpack_from(data, STATE.size + STATE_REPLY_DETAIL.size)
+        if x[1] == 3:
+            acc_lsb_per_g = 4096
     else:
         raise ValueError('invalid state ABI')
     if (x[3] | checksum | length | invalid_position) & ~ALL_MASK:
         raise ValueError('invalid state ABI')
     if not all(math.isfinite(v) for v in x[20:]):
         raise ValueError('non-finite state')
-    return Feedback(x[2], x[3], *x[4:14], tuple(v*9.8/16384 for v in x[14:17]),
+    return Feedback(x[2], x[3], *x[4:14], tuple(v*9.8/acc_lsb_per_g for v in x[14:17]),
                     tuple(v/32 for v in x[17:20]), tuple(x[20:35]),
                     tuple(x[35:50]), tuple(x[50:65]), errors, checksum, length, invalid_position)
 
@@ -286,7 +291,8 @@ def decode_servo_reply(data):
             reply['offset_limit_deg'] = x[7]
         return reply
     return {'op': x[1], 'target_id': x[2], 'ok': bool(x[3]),
-            'raw_pos': x[5], 'center_pos': x[6], 'kp': x[7], 'kd': x[8]}
+            'raw_pos': None if (x[1] == SERVO_READ and (x[4] & 1)) else x[5],
+            'center_pos': x[6], 'kp': x[7], 'kd': x[8]}
 
 def elapsed_us(now, before):
     return (now-before) & 0xffffffff

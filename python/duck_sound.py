@@ -122,6 +122,9 @@ class DuckSoundPlayer:
         play_state = None
         wake = getattr(app, 'wakeword', None)
         wake_running = False
+        shared_wake = False
+        saved_idle_audio = None
+        saved_chat_wake_audio = None
         ticket = None
         completed = False
         self.last = dict(state='preparing', kind=kind)
@@ -142,7 +145,13 @@ class DuckSoundPlayer:
             if app._closing or app.state not in ('idle', 'listening', 'speaking') or not audio.is_playback_idle():
                 raise ValueError('Chat speaker busy; try after the answer. 请等当前语音播放结束再鸭叫。')
             wake_running = bool(wake and getattr(wake, '_running', False))
-            if wake_running:
+            shared_wake = bool(wake_running and getattr(app, '_shared_wake_capture', False))
+            if shared_wake:
+                saved_idle_audio = getattr(audio, 'on_idle_audio', None)
+                saved_chat_wake_audio = getattr(audio, 'on_chat_wake_audio', None)
+                audio.on_idle_audio = None
+                audio.on_chat_wake_audio = None
+            elif wake_running:
                 await asyncio.to_thread(wake.stop)
             capture = bool(getattr(audio, '_capture_enabled', False))
             play_state = app.state
@@ -182,5 +191,8 @@ class DuckSoundPlayer:
                 # reopen capture over an answer whose capture mode changed.
                 if app.state == play_state:
                     audio.set_capture_enabled(capture)
-                if wake_running and (app.state == 'idle' or getattr(app, '_wake_interrupt_enabled', False)):
+                    if shared_wake:
+                        audio.on_idle_audio = saved_idle_audio
+                        audio.on_chat_wake_audio = saved_chat_wake_audio
+                if wake_running and not shared_wake and (app.state == 'idle' or getattr(app, '_wake_interrupt_enabled', False)):
                     wake.start()

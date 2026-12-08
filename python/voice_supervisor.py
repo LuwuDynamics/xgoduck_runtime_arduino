@@ -10,11 +10,13 @@ from local_ipc import request
 
 
 class VoiceSupervisor:
-    def __init__(self, token, motion_port=9531, voice_port=9530, on_exit=lambda: None, env=None, prepare=lambda: None):
+    def __init__(self, token, motion_port=9531, voice_port=9530, on_exit=lambda: None, env=None, prepare=lambda: None,
+                 available_cpus=None):
         self.token, self.motion_port, self.voice_port = token, motion_port, voice_port
         self.on_exit = on_exit
         self.prepare = prepare
         self.env = env or {}
+        self._available_cpus = list(available_cpus) if available_cpus is not None else None
         self.process = None
         self.restarts = 0
         self.stop_event = threading.Event()
@@ -48,7 +50,7 @@ class VoiceSupervisor:
             pass
         voice_cpus = None
         try:
-            cpus = sorted(os.sched_getaffinity(0))
+            cpus = sorted(self._available_cpus if self._available_cpus is not None else os.sched_getaffinity(0))
             if len(cpus) >= 4:
                 voice_cpus = set(cpus[2:])
             elif len(cpus) >= 2:

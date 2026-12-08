@@ -50,7 +50,8 @@ class LocalAEC:
     """
 
     SUB_FRAME_MS = 10
-    REF_BUFFER_MS = 1500  # 参考环形缓冲容量 (覆盖最长播放积压)
+    REF_BUFFER_MS = 2200  # 参考环形缓冲容量 (覆盖双 USB 声卡延迟 + GCC-PHAT 窗口)
+    _dtln_pause_delay = False
 
     def __init__(self, sample_rate=16000, frame_ms=60, ref_delay_ms=120):
         self.sample_rate = sample_rate
@@ -60,14 +61,14 @@ class LocalAEC:
         self.sub_frame_size = int(sample_rate * self.SUB_FRAME_MS / 1000)
         self._silence = bytes(self.sub_frame_size * 2)
 
-        # 参考缓冲: 设备时间轴的滑动窗口 (deque 存 10ms 子帧)。
-        # 对齐策略: 采集重启时以当时队列深度为锚, 之后每次采集帧
-        # 只从队头取 1 个子帧 —— 参考时间轴严格以设备时钟推进,
-        # 与采集线程是否卡顿/丢帧无关 (AEC3 的 delay hint 吸收固定偏差)
+        # 参考缓冲: 设备时间轴的滑动窗口 (deque 存 10ms 子帧, 供 WebRTC/speex 使用)。
+        # DTLN-AEC 使用连续样本历史缓冲 + GCC-PHAT 延迟对齐。
         max_frames = int(self.REF_BUFFER_MS / self.SUB_FRAME_MS)
         self._ref_max = max_frames
         self._ref_queue = deque(maxlen=max_frames)
         self._ref_lock = threading.Lock()
+        self._delay_lock = threading.Lock()
+        self._delay_generation = 0
         self._ref_leftover = b""   # 推入 PCM 不足一子帧的残余
         self._ref_calibrated = False  # 是否已建立深度锚点
         # 销毁保护: process/参考操作与 close 并发时直接放行,
@@ -76,56 +77,95 @@ class LocalAEC:
 
         self._backend = None
         self._aec = None
+        self._dtln_engine = None
+        self._dtln_delay = None
+        self._dtln_ref_ring = None
+        self._dtln_write_pos = 0
+        self._dtln_read_pos = 0
+        self._dtln_in_pos = 0
+        self._dtln_delta_hist = deque(maxlen=16)
+        self._dtln_delta_skip = 0
+        self._dtln_read_anchored = False
+        self._dtln_pause_delay = False
         self._sub_bytes = self.sub_frame_size * 2
-        # 首选: py-xiaozhi 官方预编译 libwebrtc_apm.so (libs/webrtc_apm,
-        # 免源码编译); 回退: pip aec-audio-processing; 再回退: speexdsp
-        try:
-            import ctypes
-            from libs import webrtc_apm as wam
-            apm = wam.WebRTCAudioProcessing()
-            cfg = wam.create_default_config()
-            cfg.echo.enabled = True
-            cfg.echo.mobile_mode = False
-            cfg.high_pass.enabled = True
-            cfg.noise_suppress.enabled = True
-            cfg.noise_suppress.noise_level = wam.NoiseSuppressionLevel.MODERATE
-            if apm.apply_config(cfg) != 0:
-                raise RuntimeError("apply_config 返回非 0")
-            self._wam = wam
-            self._apm = apm
-            self._stream_cfg = apm.create_stream_config(sample_rate, 1)
-            nf = self.sub_frame_size
-            self._apm_fin = (ctypes.c_short * nf)()
-            self._apm_fout = (ctypes.c_short * nf)()
-            self._webrtc_frame = self.sub_frame_size * 2  # 10ms 帧字节数
-            self._backend = "webrtc_apm_official"
-            print(f"[audio] 端侧AEC: 官方预编译 libwebrtc_apm (参考缓冲 "
-                  f"{self.REF_BUFFER_MS}ms, 延迟提示 {ref_delay_ms}ms)")
-        except Exception as e:
-            print(f"[audio] 官方 libwebrtc_apm 不可用: {e}")
+
+        prefer = os.environ.get("XIAOZHI_AEC_BACKEND", "auto").strip().lower()
+        # 首选: 纯 C NEON DTLN-AEC 128 (零框架依赖, 全双工回声消除 + GCC-PHAT 残差对齐)
+        if prefer in ("auto", "dtln", "dtln_aec") and sample_rate == 16000:
             try:
-                from aec_audio_processing import AudioProcessor
-                ap = AudioProcessor(enable_aec=True, enable_ns=True, ns_level=3,
-                                    enable_agc=False, enable_vad=False)
-                ap.set_stream_format(sample_rate, 1)
-                ap.set_reverse_stream_format(sample_rate, 1)
-                self._aec = ap
-                self._webrtc_frame = ap.get_frame_size() * 2  # 10ms 帧字节数
-                self._backend = "webrtc_aec3"
-                print(f"[audio] 端侧AEC: WebRTC AEC3 pip包 (参考缓冲 "
+                from libs.dtln_aec import DtlnAecEngine, GccPhatDelayTracker
+                self._dtln_engine = DtlnAecEngine(sample_rate=sample_rate)
+                self._dtln_delay = GccPhatDelayTracker(
+                    sample_rate=sample_rate,
+                    initial_delay_ms=ref_delay_ms,
+                    min_lag_ms=min(460.0, max(0.0, float(ref_delay_ms) * 0.76)),
+                    # Physical path = output latency + input latency + burst slack (UNO Q: 560-780 ms).
+                    # Longer lags are only PHAT artifacts on a silent/stale reference ring.
+                    max_lag_ms=min(1500.0, max(1000.0, float(ref_delay_ms) + 400.0)),
+                    # Real speech echo peaks on UNO Q are PSR >= 14; rejecting < 13.0
+                    # stops weak harmonic sidelobes (PSR 10.9-11.7) from locking late
+                    # and poisoning the next music/barge-in turn.
+                    psr_lock=13.0,
+                    safe_reset_cap_ms=max(560.0, min(600.0, float(ref_delay_ms))),
+                )
+                ring_samples = int(self.sample_rate * self.REF_BUFFER_MS / 1000)
+                self._dtln_ref_ring = np.zeros(ring_samples, dtype=np.int16)
+                self._backend = "dtln_aec"
+                print(f"[audio] 端侧AEC: 纯C DTLN-AEC 128 (mode={self._dtln_engine.mode}, "
+                      f"neon={self._dtln_engine.has_neon}, 参考历史 {self.REF_BUFFER_MS}ms, "
+                      f"初始延迟 {ref_delay_ms}ms)")
+            except Exception as e:
+                print(f"[audio] 纯C DTLN-AEC 不可用: {e}")
+
+        # 回退: py-xiaozhi 官方预编译 libwebrtc_apm.so → pip aec-audio-processing → speexdsp
+        if self._backend is None and prefer != "dtln_only":
+            try:
+                import ctypes
+                from libs import webrtc_apm as wam
+                apm = wam.WebRTCAudioProcessing()
+                cfg = wam.create_default_config()
+                cfg.echo.enabled = True
+                cfg.echo.mobile_mode = False
+                cfg.high_pass.enabled = True
+                cfg.noise_suppress.enabled = True
+                cfg.noise_suppress.noise_level = wam.NoiseSuppressionLevel.MODERATE
+                if apm.apply_config(cfg) != 0:
+                    raise RuntimeError("apply_config 返回非 0")
+                self._wam = wam
+                self._apm = apm
+                self._stream_cfg = apm.create_stream_config(sample_rate, 1)
+                nf = self.sub_frame_size
+                self._apm_fin = (ctypes.c_short * nf)()
+                self._apm_fout = (ctypes.c_short * nf)()
+                self._webrtc_frame = self.sub_frame_size * 2  # 10ms 帧字节数
+                self._backend = "webrtc_apm_official"
+                print(f"[audio] 端侧AEC: 官方预编译 libwebrtc_apm (参考缓冲 "
                       f"{self.REF_BUFFER_MS}ms, 延迟提示 {ref_delay_ms}ms)")
-            except Exception as e2:
-                print(f"[audio] aec-audio-processing 不可用: {e2}")
+            except Exception as e:
+                print(f"[audio] 官方 libwebrtc_apm 不可用: {e}")
                 try:
-                    from speexdsp import EchoCanceller
-                    self._aec = EchoCanceller.create(
-                        self.sub_frame_size,
-                        int(sample_rate * 300 / 1000),  # 300ms 滤波器长度
-                        sample_rate)
-                    self._backend = "speexdsp"
-                    print(f"[audio] 端侧AEC: speexdsp (参考缓冲 {self.REF_BUFFER_MS}ms)")
-                except Exception as e3:
-                    print(f"[audio] speexdsp 也不可用: {e3}, 端侧AEC关闭")
+                    from aec_audio_processing import AudioProcessor
+                    ap = AudioProcessor(enable_aec=True, enable_ns=True, ns_level=3,
+                                        enable_agc=False, enable_vad=False)
+                    ap.set_stream_format(sample_rate, 1)
+                    ap.set_reverse_stream_format(sample_rate, 1)
+                    self._aec = ap
+                    self._webrtc_frame = ap.get_frame_size() * 2  # 10ms 帧字节数
+                    self._backend = "webrtc_aec3"
+                    print(f"[audio] 端侧AEC: WebRTC AEC3 pip包 (参考缓冲 "
+                          f"{self.REF_BUFFER_MS}ms, 延迟提示 {ref_delay_ms}ms)")
+                except Exception as e2:
+                    print(f"[audio] aec-audio-processing 不可用: {e2}")
+                    try:
+                        from speexdsp import EchoCanceller
+                        self._aec = EchoCanceller.create(
+                            self.sub_frame_size,
+                            int(sample_rate * 300 / 1000),  # 300ms 滤波器长度
+                            sample_rate)
+                        self._backend = "speexdsp"
+                        print(f"[audio] 端侧AEC: speexdsp (参考缓冲 {self.REF_BUFFER_MS}ms)")
+                    except Exception as e3:
+                        print(f"[audio] speexdsp 也不可用: {e3}, 端侧AEC关闭")
 
     @property
     def available(self) -> bool:
@@ -135,9 +175,43 @@ class LocalAEC:
     def backend(self):
         return self._backend
 
+    @property
+    def supports_wake_aec(self) -> bool:
+        # Local wake-word models (including xiaoya_int8) must see raw pre-AEC
+        # audio: even neural DTLN-AEC double-talk resynthesis degrades wake-word
+        # mel features during loud continuous music/TTS playback.
+        return False
+
+    @property
+    def estimated_delay_ms(self):
+        if self._dtln_delay is None:
+            return None
+        return round(self._dtln_delay.estimated_delay_ms, 1)
+
+    @property
+    def delay_locked(self) -> bool:
+        return bool(self._dtln_delay is not None and self._dtln_delay.locked)
+
     # ---------- 参考缓冲 (采集线程排空 far 时 push / 采集帧时 pop) ----------
     def push_reference(self, pcm: bytes):
-        """采集线程排空 far 队列时调用: 按 10ms 子帧切分入队 (设备时间轴)"""
+        """采集线程排空 far 队列时调用: 推入参考 PCM (设备时间轴)"""
+        if self._backend == "dtln_aec":
+            n_bytes = len(pcm) & ~1
+            if n_bytes <= 0:
+                return
+            samples = np.frombuffer(pcm[:n_bytes], dtype="<i2")
+            n = samples.size
+            with self._ref_lock:
+                ring = self._dtln_ref_ring
+                if ring is None:
+                    return
+                if n >= ring.size:
+                    ring[:] = samples[-ring.size:]
+                else:
+                    ring[:-n] = ring[n:]
+                    ring[-n:] = samples
+                self._dtln_write_pos += n
+            return
         with self._ref_lock:
             buf = self._ref_leftover + pcm
             fsz = self.sub_frame_size * 2
@@ -148,9 +222,53 @@ class LocalAEC:
 
     def pop_reference(self, n: int = 1) -> bytes:
         """为 n 个 10ms 近端子帧取对齐的参考。
-        首次调用 (或 clear 后) 修剪到锚定深度再消费 —— 采集/打断重启
-        都是时间轴断点; 之后每子帧固定从队头取 1 帧 —— 参考按设备
-        时钟推进, 处理线程卡顿/丢块不会造成时间轴错位"""
+        DTLN-AEC 从连续历史缓冲中按稳态读游标 1:1 顺序切片 (不受 PortAudio
+        180-360ms 突发回调抖动影响)，由 GCC-PHAT 残差校正器消除物理相位误差;
+        传统后端按锚定深度从队头消费。"""
+        if self._backend == "dtln_aec":
+            need = max(1, int(n)) * self.sub_frame_size
+            out = np.zeros(need, dtype=np.int16)
+            with self._ref_lock:
+                ring = self._dtln_ref_ring
+                if ring is None or self._dtln_write_pos <= 0:
+                    return out.tobytes()
+                self._dtln_in_pos += need
+                if self._dtln_delta_skip > 0:
+                    self._dtln_delta_skip -= 1
+                else:
+                    self._dtln_delta_hist.append(self._dtln_write_pos - self._dtln_in_pos)
+                target_delay = self._dtln_delay.effective_delay_samples
+                if len(self._dtln_delta_hist) >= 4:
+                    smooth_write = self._dtln_in_pos + int(round(float(np.median(self._dtln_delta_hist))))
+                else:
+                    smooth_write = self._dtln_write_pos
+                valid_start = max(0, self._dtln_write_pos - ring.size)
+                valid_end = self._dtln_write_pos
+                target_start = smooth_write - target_delay - need
+                if self._dtln_write_pos > ring.size:
+                    target_start = max(valid_start, target_start)
+                target_start = min(valid_end, target_start)
+                if not self._dtln_read_anchored:
+                    self._dtln_read_pos = target_start
+                    self._dtln_read_anchored = True
+                elif ((self._dtln_write_pos > ring.size and self._dtln_read_pos < valid_start)
+                      or self._dtln_read_pos > valid_end):
+                    # Only re-anchor when the read cursor actually exits the 2.2 s ring
+                    # (prolonged pause/stall), never on normal 60-360 ms PortAudio bursts.
+                    self._dtln_read_pos = target_start
+                s0 = self._dtln_read_pos
+                s1 = s0 + need
+                v0 = max(s0, valid_start)
+                v1 = min(s1, valid_end)
+                if v0 < v1:
+                    ring_base = self._dtln_write_pos - ring.size
+                    a0 = v0 - ring_base
+                    a1 = v1 - ring_base
+                    d0 = v0 - s0
+                    d1 = v1 - s0
+                    out[d0:d1] = ring[a0:a1]
+                self._dtln_read_pos = s1
+            return out.tobytes()
         fsz = self.sub_frame_size * 2
         with self._ref_lock:
             if not self._ref_calibrated:
@@ -170,16 +288,88 @@ class LocalAEC:
             return out
 
     def clear(self):
-        """打断场景 (清空播放队列): 旧参考全部作废"""
+        """打断场景 (清空播放队列): 旧参考全部作废并释放旧延迟锁以防 ALSA 重启后滞后"""
+        if self._backend == "dtln_aec":
+            with self._ref_lock:
+                if self._dtln_ref_ring is not None:
+                    self._dtln_ref_ring.fill(0)
+                self._dtln_write_pos = 0
+                self._dtln_read_pos = 0
+                self._dtln_in_pos = 0
+                self._dtln_delta_hist.clear()
+                self._dtln_delta_skip = 0
+                self._dtln_read_anchored = False
+            with self._delay_lock:
+                self._delay_generation += 1
+                self._dtln_pause_delay = False
+                if self._dtln_delay is not None:
+                    self._dtln_delay.reset_window(keep_lock=False)
+            if self._dtln_engine is not None:
+                self._dtln_engine.reset()
+            return
         with self._ref_lock:
             self._ref_queue.clear()
             self._ref_leftover = b""
             self._ref_calibrated = False
 
-    def calibrate(self):
-        """采集重启/打断场景: 保留连续的 far 历史 (队列已按设备时钟
-        推进), 只修剪到 延迟+余量 深度 —— 避免积压的旧参考超出
-        AEC3 滤波器范围造成错位"""
+    def note_output_restart(self):
+        """输出流 abort/start 重启后清空旧突发历史, 暂停 GCC-PHAT 避免在静音过渡期
+        对残留尾音做 -120ms 跳变, 等待下一轮播报 unlock_delay() 时平滑重锚"""
+        if self._backend == "dtln_aec":
+            with self._ref_lock:
+                self._dtln_delta_hist.clear()
+                self._dtln_delta_skip = 3
+            with self._delay_lock:
+                self._delay_generation += 1
+                self._dtln_pause_delay = True
+                if self._dtln_delay is not None:
+                    self._dtln_delay.reset_window(keep_lock=True)
+
+    def note_input_stop(self):
+        """采集流关闭时清空写-读平滑历史, 防止跨流重开残留旧偏置"""
+        if self._backend == "dtln_aec":
+            with self._ref_lock:
+                self._dtln_delta_hist.clear()
+                self._dtln_delta_skip = 0
+
+    def track_idle_input(self, n_samples: int):
+        """采集暂停/待机期 (输入输出流仍连续运行) 维持平滑写-读差值历史,
+        避免恢复采集或 Duck.Quack 结束后重锚撞上 PortAudio 突发波峰"""
+        if self._backend == "dtln_aec" and n_samples > 0:
+            with self._ref_lock:
+                if self._dtln_write_pos <= 0:
+                    return
+                self._dtln_in_pos += n_samples
+                if self._dtln_delta_skip > 0:
+                    self._dtln_delta_skip -= 1
+                else:
+                    self._dtln_delta_hist.append(self._dtln_write_pos - self._dtln_in_pos)
+
+    def unlock_delay(self):
+        """输出流重启后释放旧延迟锁 (不清空参考历史, 让新一轮播报快速重锁因果延迟)"""
+        if self._backend == "dtln_aec":
+            with self._delay_lock:
+                self._delay_generation += 1
+                self._dtln_pause_delay = False
+                if self._dtln_delay is not None:
+                    self._dtln_delay.reset_window(keep_lock=False)
+            with self._ref_lock:
+                self._dtln_read_anchored = False
+
+    def calibrate(self, *, clear_history: bool = True):
+        """采集重启/打断场景: 保留连续的 far 历史, 重新锚定读游标并解锁残差追踪"""
+        if self._backend == "dtln_aec":
+            with self._delay_lock:
+                self._delay_generation += 1
+                self._dtln_pause_delay = False
+                if self._dtln_delay is not None:
+                    self._dtln_delay.reset_window(keep_lock=False)
+            with self._ref_lock:
+                if clear_history:
+                    self._dtln_delta_hist.clear()
+                    self._dtln_delta_skip = 0
+                self._dtln_read_anchored = False
+            return
         with self._ref_lock:
             self._trim_locked()
             self._ref_calibrated = True
@@ -192,9 +382,66 @@ class LocalAEC:
 
     # ---------- 处理 ----------
     def process(self, near: bytes, far: bytes) -> bytes:
-        """近端帧 + 对齐后的同长参考帧 → 消回声后的帧 (按 10ms 子帧处理)"""
+        """近端帧 + 对齐后的同长参考帧 → 消回声后的帧"""
         if self._backend is None or self._destroyed:
             return near
+        if self._backend == "dtln_aec":
+            engine = self._dtln_engine
+            delay = self._dtln_delay
+            if engine is None:
+                return near
+            reset_engine_after = False
+            if delay is not None and self._dtln_write_pos > 0 and not self._dtln_pause_delay:
+                n_bytes = len(near) & ~1
+                if n_bytes > 0:
+                    near_f32 = np.frombuffer(near[:n_bytes], dtype="<i2").astype(np.float32) * (1.0 / 32768.0)
+                    with self._delay_lock:
+                        delay_gen = self._delay_generation
+                        ready = False if self._dtln_pause_delay else delay.push_near(near_f32)
+                        near_snap = delay._near_hist.copy() if ready else None
+                    if ready:
+                        with self._ref_lock:
+                            ring = self._dtln_ref_ring
+                            valid = min(self._dtln_write_pos, ring.size) if ring is not None else 0
+                            ref_snap = ring[-valid:].copy() if valid > 0 else None
+                            snap_write_pos = self._dtln_write_pos
+                            snap_read_pos = self._dtln_read_pos
+                            snap_anchored = self._dtln_read_anchored
+                        if ref_snap is not None and ref_snap.size > near_f32.size and snap_anchored:
+                            ref_f32 = ref_snap.astype(np.float32) * (1.0 / 32768.0)
+                            est_delay_ms, est_psr = delay.estimate(near_snap, ref_f32)
+                            err_ms = None
+                            if est_delay_ms is not None:
+                                # Residual error relative to the steady read cursor:
+                                # completely invariant to PortAudio output/input burst jitter.
+                                cur_offset_ms = (snap_write_pos - snap_read_pos) * 1000.0 / self.sample_rate
+                                err_ms = cur_offset_ms - (est_delay_ms - delay.causal_lead_ms)
+                            with self._delay_lock:
+                                if self._delay_generation == delay_gen and not self._dtln_pause_delay:
+                                    updated, corr_ms, psr = delay.apply_residual(err_ms, est_delay_ms, est_psr)
+                                else:
+                                    updated, corr_ms, psr = False, 0.0, 0.0
+                            if updated:
+                                shift = int(round(corr_ms * self.sample_rate / 1000.0))
+                                with self._ref_lock:
+                                    if self._dtln_read_anchored:
+                                        new_pos = self._dtln_read_pos + shift
+                                        valid_start = max(0, self._dtln_write_pos - self._dtln_ref_ring.size)
+                                        self._dtln_read_pos = max(valid_start, min(self._dtln_write_pos, new_pos))
+                                if corr_ms >= 60.0 or corr_ms <= -160.0:
+                                    # Only flush LSTM hidden state on genuine non-causal
+                                    # misalignment (+60 ms) or extreme (>160 ms) initial offset.
+                                    # Normal negative causal slides (-20..-159 ms) must NOT wipe
+                                    # the LSTM mid-utterance, which otherwise suppresses near-end
+                                    # double-talk speech by ~18 dB for ~1.5 s.
+                                    reset_engine_after = True
+                                print(f"[audio] DTLN-AEC 延迟锁定: {delay.estimated_delay_ms:.1f}ms "
+                                      f"(校正 {corr_ms:+.1f}ms, 因果超前 {delay.causal_lead_ms:.0f}ms, PSR={psr:.1f})",
+                                      flush=True)
+            out = engine.process_pcm16(near, far)
+            if reset_engine_after:
+                engine.reset(keep_hangover=True)
+            return out
         if self._backend == "webrtc_apm_official":
             import ctypes
             # 显式延迟提示: 回调消费→实际出声的声卡缓冲 + 声学路径,
@@ -258,6 +505,15 @@ class LocalAEC:
         # 先标记销毁: 并发进入 process/参考操作的线程会立即直通,
         # 之后再销毁 ctypes 句柄, 避免 use-after-free 段错误
         self._destroyed = True
+        if self._backend == "dtln_aec":
+            try:
+                if self._dtln_engine is not None:
+                    self._dtln_engine.close()
+            except Exception:
+                pass
+            self._dtln_engine = None
+            self._dtln_delay = None
+            self._dtln_ref_ring = None
         if self._backend == "webrtc_apm_official":
             try:
                 apm = getattr(self, "_apm", None)
@@ -370,6 +626,7 @@ class AudioCodec:
         self._input_callbacks = 0
         self._aec_frames = 0
         self._aec_reference_resets = 0
+        self._output_phase_changed = False
         self._last_input_at = None
         self._max_input_gap_ms = self._max_input_work_ms = 0.
         self._max_capture_work_ms = self._max_capture_age_ms = 0.
@@ -415,6 +672,10 @@ class AudioCodec:
         self._output_underflows = self._input_overflows = self._output_callbacks = 0
         self._pcm_starvations = 0
         self._last_output_at = None
+        self._output_started_at = None
+        self._output_stall_reported = False
+        self.output_stall_timeout_s = 2.5
+        self.on_output_stall = None
         self._max_output_gap_ms = 0.
         self._audible_until = 0.
         self._opus_generation = self._pcm_generation = 0
@@ -436,6 +697,8 @@ class AudioCodec:
             latency=self.output_latency,
             callback=self._output_callback)
         self.output_stream.start()
+        self._output_started_at = time.monotonic()
+        self._output_stall_reported = False
 
         self._capture_thread = threading.Thread(target=self._capture_loop, daemon=True)
         self._capture_thread.start()
@@ -481,6 +744,9 @@ class AudioCodec:
                 pass
         with self._near_q_lock:
             self._near_q.clear()
+        note_stop = getattr(self.aec, "note_input_stop", None)
+        if callable(note_stop):
+            note_stop()
 
     def close(self):
         # 顺序关键: 先停工作线程 (它们持有 AEC ctypes 句柄的并发使用),
@@ -492,7 +758,7 @@ class AudioCodec:
         self.close_input()
         for s in (self.output_stream,):
             try:
-                if s:
+                if s and not self._output_stall_reported:
                     s.stop()
                     s.close()
             except Exception:
@@ -586,6 +852,11 @@ class AudioCodec:
             started = time.monotonic()
             try:
                 self._drain_far(through=far_seq)
+                if (not capturing or not cancel_echo or pcm is None
+                        or generation != self._capture_generation) and self.aec.available:
+                    track = getattr(self.aec, "track_idle_input", None)
+                    if callable(track):
+                        track(self.input_frame_size)
                 if (pcm is None or (not capturing and idle_sink is None) or self.on_audio_frame is None
                         or generation != self._capture_generation):
                     continue
@@ -598,24 +869,35 @@ class AudioCodec:
                     pcm = self.input_downmix(pcm)
                     if len(pcm) != self.input_frame_size * 2:
                         raise ValueError('mono selector returned an invalid frame')
+                ran_aec = False
+                aec_avail = self.aec.available
                 if capturing:
                     self._dump("near", pcm)
-                    if wake_sink is not None:
-                        # Wake listens to the raw near-end: AEC double-talk
-                        # suppression can erase the user's wake word with the echo.
-                        wake_pcm = self.input_transform(pcm)
-                    sync = (generation, overflows)
-                    skipped = previous is not None and sequence != previous + 1
-                    if self.aec.available and (sync != self._capture_sync or skipped):
-                        # Re-anchor after the far history for this block has arrived.
-                        self.aec.calibrate()
-                        self._capture_sync = sync
-                    if self.aec.available and cancel_echo:
+                    if aec_avail and cancel_echo:
+                        if wake_sink is not None:
+                            # Wake detection always uses raw pre-AEC audio so
+                            # double-talk suppression/resynthesis cannot erase
+                            # the wake word during loud music or TTS playback.
+                            wake_pcm = self.input_transform(pcm)
+                        sync = (generation, overflows)
+                        skipped = previous is not None and sequence != previous + 1
+                        prev_overflows = self._capture_sync[1] if self._capture_sync is not None else overflows
+                        overflow_changed = overflows != prev_overflows
+                        if sync != self._capture_sync or skipped:
+                            # Re-anchor after the far history for this block has arrived.
+                            if getattr(self.aec, "backend", None) == "dtln_aec":
+                                self.aec.calibrate(clear_history=bool(skipped or overflow_changed))
+                            else:
+                                self.aec.calibrate()
+                            self._capture_sync = sync
                         n_sub = self.input_frame_size // self.aec.sub_frame_size
                         far = self.aec.pop_reference(max(1, n_sub))
                         pcm = self.aec.process(pcm, far)
+                        ran_aec = True
                         self._aec_frames += 1
                         self._dump("aec_out", pcm)
+                    else:
+                        self._capture_sync = None
                 # Product capture gain runs once per path in this worker,
                 # without changing AEC near/far levels or the real-time callback.
                 pcm = self.input_transform(pcm)
@@ -625,7 +907,7 @@ class AudioCodec:
                     idle_sink(pcm, captured_at, overflows, sequence)
                     continue  # The local detector consumes PCM; idle audio never needs Opus.
                 if wake_sink is not None:
-                    wake_sink(wake_pcm, captured_at, overflows, sequence)
+                    wake_sink(wake_pcm if ran_aec else pcm, captured_at, overflows, sequence)
                 opus = self.opus_encoder.encode(pcm, self.input_frame_size)
                 if (self._running and self.input_stream is not None
                         and generation == self._capture_generation
@@ -661,6 +943,11 @@ class AudioCodec:
         self._last_opus_time = now
         if not self._opus_fed:
             self._opus_fed = True  # TTS 音频开始供数 (欠载检测以此为播报期起点)
+            if self._output_phase_changed:
+                self._output_phase_changed = False
+                unlock = getattr(self.aec, "unlock_delay", None)
+                if callable(unlock):
+                    unlock()
             self._prebuf = []      # 新一轮供数: 开启预缓冲攒集
             self._plc_count = 0
             self._plc_stopped = False
@@ -785,7 +1072,17 @@ class AudioCodec:
     def _clear_play_queue_locked(self, clear_pcm, *, reset_aec=True):
         """清空播放队列; clear_pcm=False 时保留已解码入缓冲的音频
         (用于 TTS 新句开始: 只丢未解码的 opus 残留, 不清掉提示音)"""
+        # Disarm PLC padding and invalidate in-flight decodes BEFORE clearing PCM
+        # or sleeping during output_stream.abort()/start(); otherwise _play_loop
+        # wakes up during the 30 ms settle sleep, injects a ghost PLC frame into
+        # _play_pcm_buf, makes is_playback_idle() False, and tricks state transitions
+        # into resetting DTLN-AEC right when acoustic echo is still ringing.
         self._opus_generation += 1
+        self._opus_fed = False  # 本轮 TTS 结束/被打断, 复位欠载检测
+        self._last_opus_time = 0.0
+        self._prebuf = None    # jitter buffer 状态一并复位 (打断立即静音)
+        self._plc_stopped = True
+        self._plc_count = AudioConfig.PLC_MAX_FRAMES
         cleared = 0
         while True:
             try:
@@ -803,18 +1100,27 @@ class AudioCodec:
                 self.output_reset_observer()
             # A software queue clear cannot remove 500 ms already queued in ALSA.
             if self._audible_until > time.monotonic() and self.output_stream and self._running:
-                self.output_stream.abort()
-                self.output_stream.start()
-                self._last_output_at = None
+                try:
+                    self.output_stream.abort()
+                    time.sleep(0.03)
+                    self.output_stream.start()
+                    self._last_output_at = None
+                    self._output_started_at = time.monotonic()
+                    self._output_stall_reported = False
+                    self._output_phase_changed = True
+                    note = getattr(self.aec, "note_output_restart", None)
+                    if callable(note):
+                        note()
+                except Exception as e:
+                    print(f"[audio] 重置输出流异常: {e}", flush=True)
             self._audible_until = 0.
         if reset_aec:
-            self._reference_generation += 1
+            with self._play_pcm_lock:
+                self._reference_generation += 1
             self._far_pending.clear()
             self.aec.clear()
+            self._output_phase_changed = False
             self._aec_reference_resets += 1
-        self._opus_fed = False  # 本轮 TTS 结束/被打断, 复位欠载检测
-        self._last_opus_time = 0.0
-        self._prebuf = None    # jitter buffer 状态一并复位 (打断立即静音)
         self._plc_count = 0
         self._plc_stopped = False
         if cleared:
@@ -866,9 +1172,11 @@ class AudioCodec:
         with self._near_q_lock:
             queued = len(self._near_q)
         backend = getattr(self.aec, 'backend', None)
+        delay_ms = getattr(self.aec, 'estimated_delay_ms', None)
         return dict(input_latency_ms=latency_ms, input_callbacks=self._input_callbacks,
                     aec_enabled=bool(self.aec_enabled and self.aec.available),
                     aec_backend=backend if isinstance(backend, str) else None,
+                    aec_delay_ms=delay_ms if isinstance(delay_ms, (int, float)) and not isinstance(delay_ms, bool) else None,
                     aec_frames=self._aec_frames, aec_reference_resets=self._aec_reference_resets,
                     capture_queue_ms=queued * self.frame_ms,
                     capture_queue_peak_ms=self._capture_queue_peak * self.frame_ms,
@@ -877,6 +1185,34 @@ class AudioCodec:
                     max_input_callback_ms=round(self._max_input_work_ms, 3),
                     max_capture_work_ms=round(self._max_capture_work_ms, 1),
                     max_capture_age_ms=round(self._max_capture_age_ms, 1))
+
+    def output_stall_ms(self) -> float:
+        """Elapsed ms since the last output callback while the output stream is running."""
+        if not self._running or self.output_stream is None:
+            return 0.0
+        ref = self._last_output_at if self._last_output_at is not None else self._output_started_at
+        if ref is None:
+            return 0.0
+        return max(0.0, (time.monotonic() - ref) * 1000.0)
+
+    def _check_output_stall(self):
+        """Lock-free watchdog detecting a wedged ALSA/USB output stream (hw_ptr stuck in poll)."""
+        if self._output_stall_reported or not self._running or self.output_stream is None:
+            return
+        stall_ms = self.output_stall_ms()
+        if stall_ms < self.output_stall_timeout_s * 1000.0:
+            return
+        self._output_stall_reported = True
+        pcm_ms = len(self._play_pcm_buf) * 1000 // max(1, 2 * self.output_rate)
+        print(f"[audio] 输出流卡死 {stall_ms:.0f}ms "
+              f"(output_callbacks={self._output_callbacks}, pcm_buffer_ms={pcm_ms})",
+              flush=True)
+        cb = self.on_output_stall
+        if callable(cb):
+            try:
+                cb(stall_ms)
+            except Exception as e:
+                print(f"[audio] 输出卡死恢复回调失败: {e}", flush=True)
 
     def playback_status(self):
         with self._play_pcm_lock:
@@ -890,6 +1226,8 @@ class AudioCodec:
                     queued_audio_ms=self.play_queue.qsize() * self.frame_ms,
                     output_underflows=self._output_underflows, input_overflows=self._input_overflows,
                     pcm_starvations=self._pcm_starvations, output_callbacks=self._output_callbacks,
+                    output_stall_ms=round(self.output_stall_ms(), 1),
+                    output_stalled=bool(self._output_stall_reported),
                     hardware_tail_ms=round(max(0., self._audible_until - time.monotonic()) * 1000, 1),
                     max_callback_gap_ms=round(self._max_output_gap_ms, 1), **self.capture_status())
 
@@ -902,6 +1240,7 @@ class AudioCodec:
         if self._last_output_at is not None:
             self._max_output_gap_ms = max(self._max_output_gap_ms, (now - self._last_output_at) * 1000)
         self._last_output_at = now
+        self._output_stall_reported = False
         self._output_callbacks += 1
         if not self._running:
             outdata[:] = b"\x00" * (frames * 2)
@@ -990,6 +1329,7 @@ class AudioCodec:
         取包超时 20ms: 队列空时及时进入 PLC 垫帧判定"""
         while self._running:
             self._drain_stream_events()
+            self._check_output_stall()
             try:
                 generation, opus_data = self.play_queue.get(timeout=0.02)
             except queue.Empty:
@@ -1091,5 +1431,12 @@ class AudioCodec:
                     latency=self.output_latency,
                     callback=self._output_callback)
                 self.output_stream.start()
+                self._last_output_at = None
+                self._output_started_at = time.monotonic()
+                self._output_stall_reported = False
+                self._output_phase_changed = True
+                note = getattr(self.aec, "note_output_restart", None)
+                if callable(note):
+                    note()
             except Exception as e:
                 print(f"[audio] 重建输出流失败: {e}")

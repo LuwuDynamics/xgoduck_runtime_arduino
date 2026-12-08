@@ -402,36 +402,36 @@ class BaselineTest(unittest.TestCase):
         self.c.battery_warning = Mock()
         with patch('controller.threading.Thread') as audio:
             for _ in range(41):
-                self.battery_tick(6000)
+                self.battery_tick(6700)
             self.assertEqual(self.c.status()['battery'],
-                             dict(voltage_v=6.0, below_threshold=False, low=False, phase='normal'))
+                             dict(voltage_v=6.7, below_threshold=False, low=False, phase='normal'))
             self.assertIsNone(self.c.battery_since)
             for _ in range(8):
-                self.battery_tick(5900)
+                self.battery_tick(6600)
             self.assertIsNotNone(self.c.battery_since)
-            self.battery_tick(6000)
+            self.battery_tick(6700)
             self.assertIsNone(self.c.battery_since)
             for _ in range(40):
-                self.battery_tick(5900)
+                self.battery_tick(6600)
             self.assertEqual(self.c.status()['battery'],
-                             dict(voltage_v=5.9, below_threshold=True, low=False, phase='normal'))
-            self.battery_tick(5900)
+                             dict(voltage_v=6.6, below_threshold=True, low=False, phase='normal'))
+            self.battery_tick(6600)
             self.assertEqual(self.c.battery_phase, 'warning')
             audio.assert_called_once_with(target=self.c._play_battery_warning,
                                           args=(self.c.battery_warning_done,),
                                           name='battery-warning', daemon=True)
             self.assertEqual(self.c.status()['battery'],
-                             dict(voltage_v=5.9, below_threshold=True, low=True, phase='warning'))
+                             dict(voltage_v=6.6, below_threshold=True, low=True, phase='warning'))
             with self.assertRaisesRegex(ValueError, 'Low battery'):
                 self.c.set_mode('hold')
             for _ in range(64):
-                self.battery_tick(5900)
+                self.battery_tick(6600)
             self.assertEqual(self.c.battery_phase, 'warning')
             self.assertEqual(self.c.sitstand_phase, 'sit')
             self.assertEqual(self.c.status()['active_model'], 'xgoduck_sitstand.onnx')
             self.c._play_battery_warning(self.c.battery_warning_done)
             self.c.battery_warning.assert_called_once_with()
-            self.battery_tick(5900)
+            self.battery_tick(6600)
             self.assertEqual(self.c.battery_phase, 'locked')
             self.assertEqual(wire.COMMAND.unpack(self.c.bridge.notify.call_args.args[1])[4], wire.DISARM)
             for _ in range(20):
@@ -443,6 +443,34 @@ class BaselineTest(unittest.TestCase):
             self.assertEqual(self.c.battery_phase, 'normal')
             self.assertEqual(self.c.mode, 'off')
             audio.assert_called_once()
+
+    def test_charge_reminder_requires_fresh_low_voltage_and_rearms_after_charge(self):
+        self.make_motion(enabled=True, synchronized_clock=True)
+        self.c.set_mode('policy')
+        self.c.battery_warning = Mock()
+        with patch('controller.threading.Thread') as audio:
+            for _ in range(82):
+                self.battery_tick(7000)
+            for _ in range(80):
+                self.battery_tick(6900)
+            self.battery_tick(6900, elapsed=.5)  # A gap restarts confirmation.
+            for _ in range(79):
+                self.battery_tick(6900)
+            audio.assert_not_called()
+            self.battery_tick(6900)
+            audio.assert_called_once_with(target=self.c.battery_warning, kwargs={'reminder': True},
+                                          name='charge-reminder', daemon=True)
+            self.assertEqual((self.c.battery_phase, self.c.mode), ('normal', 'policy'))
+            for mv in [7000]*24 + [7600]*8 + [6800]*90:
+                self.battery_tick(mv)
+            audio.assert_called_once()
+            for mv in [7600]*17 + [6900]*81:
+                self.battery_tick(mv)
+            self.assertEqual(audio.call_count, 2)
+            for _ in range(41):
+                self.battery_tick(6600)
+            self.assertEqual(self.c.battery_phase, 'warning')
+            self.assertEqual(audio.call_args.kwargs['name'], 'battery-warning')
 
     def test_short_warning_allows_sit_to_run_before_disarm(self):
         self.make_motion(enabled=True, synchronized_clock=True)
@@ -712,18 +740,36 @@ class BaselineTest(unittest.TestCase):
                 patch.object(policy, 'action_to_deg', wraps=policy.action_to_deg) as target, \
                 patch.object(policy, 'reset_action_filter', wraps=policy.reset_action_filter) as reset:
             self.finish_preparation()
-            self.assertEqual(infer.call_args.kwargs, {'action_alphas': (0.2, 0.2)})
-            self.assertEqual(target.call_args.kwargs, {'action_scale': 1.1})
+            self.assertEqual(infer.call_args.kwargs, {'action_alphas': controller.SITSTAND_STAND_ALPHAS})
+            self.assertEqual(target.call_args.kwargs, {'action_scale': controller.SITSTAND_STAND_ACTION_SCALE})
             reset.assert_not_called()
         deadline = self.c.sitstand_until
         self.assertAlmostEqual(deadline - self.now, 1.2)
-        self.now = deadline - .01
-        self.feedback()
-        self.c.step()
+        # Must NOT hand off before SITSTAND_STAND_MIN_S (0.55s) even when upright & calm
+        for _ in range(10):
+            self.now += .02
+            self.feedback()
+            self.c.step()
         self.assertEqual(self.c.sitstand_phase, 'stand')
-        self.now = deadline + .01
-        self.feedback()
-        self.c.step()
+        # Crash [24] regression: knees < 32 deg (Lkn=+8, Rkn=-7) MUST NOT hand off while ankles are flexed (+39/-49)
+        self.now = deadline + .02
+        bad_angles = list(controller.DEFAULT_DEG)
+        bad_angles[controller.SITSTAND_KNEE_INDICES[0]] = 8.0
+        bad_angles[controller.SITSTAND_KNEE_INDICES[1]] = -7.0
+        bad_angles[controller.ROULADE_ANKLE_INDICES[0]] = 39.0
+        bad_angles[controller.ROULADE_ANKLE_INDICES[1]] = -49.0
+        for _ in range(12):
+            self.now += .02
+            self.feedback(angles=bad_angles)
+            self.c.step()
+        self.assertEqual(self.c.sitstand_phase, 'stand')
+        # Once upright & calm at HOME for SITSTAND_SETTLE_FRAMES (8), hand off cleanly to walk
+        for i in range(controller.SITSTAND_SETTLE_FRAMES):
+            self.now += .02
+            self.feedback(angles=list(controller.DEFAULT_DEG))
+            self.c.step()
+            if i < controller.SITSTAND_SETTLE_FRAMES - 1:
+                self.assertEqual(self.c.sitstand_phase, 'stand')
         self.assertEqual(self.c.sitstand_phase, 'idle')
         self.assertEqual(self.c.status()['active_model'], 'xgoduck_walk.onnx')
 
@@ -862,6 +908,263 @@ class BaselineTest(unittest.TestCase):
         self.access.tick()
         self.assertEqual(self.access.action['state'], 'completed')
         self.assertEqual(self.c.status()['active_model'], 'xgoduck_walk.onnx')
+
+    def test_lease_status_matches_full_status_and_default_deg_cache_tracks_home(self):
+        self.make_motion(enabled=True, synchronized_clock=True)
+        self.c.set_mode('policy')
+        self.c.step()
+        for mask in (wire.ALL_MASK, wire.ALL_MASK & ~(1 << 2)):
+            self.feedback(enabled=True, mask=mask)
+            full = self.c.status()
+            light = self.c.lease_status()
+            for key, value in light.items():
+                if key in ('servo_ids', 'motion_servo_ids', 'missing_joint_ids'):
+                    self.assertEqual(list(value), full[key], key)
+                elif key in ('action_preparation', 'pick', 'roulade', 'sitstand', 'left_kick', 'right_kick'):
+                    for subkey, subval in value.items():
+                        self.assertEqual(subval, full[key][subkey], f'{key}.{subkey}')
+                else:
+                    self.assertEqual(value, full[key], key)
+        deg1 = self.c.policy.default_deg
+        deg1[0] += 99.0
+        self.assertNotEqual(self.c.policy.default_deg[0], deg1[0])
+        orig = float(self.c.policy.home_deg[0])
+        try:
+            self.c.policy.home_deg[0] = orig + 5.0
+            self.assertAlmostEqual(self.c.policy.default_deg[0], orig + 5.0, places=4)
+        finally:
+            self.c.policy.home_deg[0] = orig
+
+    def test_roulade_closed_loop_early_handoff_and_rise_extension(self):
+        self.make_motion(enabled=True, synchronized_clock=True)
+        self.c.set_mode('policy')
+        self.c.step()
+
+        # 1) Early completion + native V12 phase command (`twist[0]`) and dual-stage settle alpha ramp:
+        #    During flip (<300°): twist[0]==0.0, alpha==ROULADE_ALPHA (0.18).
+        #    Once inverted & accum>=300° & grav_z<-0.55: twist[0] latches 1.0 sticky, alpha ramps 0.18->0.38 over 0.20s.
+        self.c.start_roulade()
+        self.finish_preparation()
+        self.assertEqual(self.c.status()['active_model'], 'xgoduck_roulade.onnx')
+        roul_calls = []
+        orig_roul = self.c.roulade_policy.infer
+
+        def spy_roul_infer(*a, **kw):
+            roul_calls.append((list(a[4]), kw.get('action_alphas')))
+            return orig_roul(*a, **kw)
+
+        wy_roll = math.radians(335.0) / 1.24
+        with patch.object(self.c.roulade_policy, 'infer', side_effect=spy_roul_infer):
+            for k in range(62):
+                self.now += .02
+                self.feedback()
+                theta = math.radians(335.0) * ((k + 1) / 62.0)
+                self.c.filtered['grav'] = [math.sin(theta), 0.0, -math.cos(theta)]
+                self.c.filtered['gyro_rad'] = [0.0, wy_roll, 0.0]
+                self.c.step()
+            self.assertTrue(self.c.status()['roulade']['active'])
+            # Flip start must have twist[0]==0.0 and ROULADE_ALPHA; end of roll (>300° & gz<-0.55) must have latched twist[0]==1.0
+            self.assertEqual(roul_calls[0][0][0], 0.0)
+            self.assertEqual(roul_calls[0][1], (controller.ROULADE_ALPHA, controller.ROULADE_ALPHA))
+            self.assertEqual(roul_calls[-1][0][0], 1.0)
+            self.assertGreater(roul_calls[-1][1][0], controller.ROULADE_ALPHA)
+            # High body pitch rate (-2.1 rad/s > 1.2 rad/s) & backward bounce (-18°) must keep twist[0]==1.0 sticky & ramp alpha->0.38!
+            for _ in range(12):
+                self.now += .02
+                self.feedback()
+                self.c.filtered['grav'] = [math.sin(math.radians(-18.0)), 0.0, -math.cos(math.radians(-18.0))]
+                self.c.filtered['gyro_rad'] = [0.0, -2.1, 0.0]
+                self.c.step()
+                self.assertTrue(self.c.status()['roulade']['active'])
+            self.assertEqual(roul_calls[-1][0][0], 1.0)
+            self.assertAlmostEqual(roul_calls[-1][1][0], controller.ROULADE_STAND_ALPHA, places=4)
+        # Calm upright hold for ROULADE_SETTLE_FRAMES -> hands off on final frame with clean walk filter reset!
+        seeded_seen = []
+        orig_infer = self.c.walk_policy.infer
+
+        def spy_walk_infer(*a, **kw):
+            seeded_seen.append(self.c.walk_policy._act_filt.copy())
+            return orig_infer(*a, **kw)
+
+        with patch.object(self.c.walk_policy, 'infer', side_effect=spy_walk_infer):
+            for f in range(controller.ROULADE_SETTLE_FRAMES):
+                self.now += .02
+                self.feedback()
+                self.c.filtered['grav'] = [0.0, 0.0, -1.0]
+                self.c.filtered['gyro_rad'] = [0.0, 0.3, 0.0]
+                self.c.step()
+                if f < controller.ROULADE_SETTLE_FRAMES - 1:
+                    self.assertTrue(self.c.status()['roulade']['active'])
+        self.assertFalse(self.c.status()['roulade']['active'])
+        self.assertEqual(self.c.status()['active_model'], 'xgoduck_walk.onnx')
+        self.assertEqual(len(seeded_seen), 1)
+        self.assertTrue((abs(seeded_seen[0]) < 1e-6).all())
+
+        # 2) Slow rise extension + race-condition regression test:
+        #    When now is 5 ms before ROULADE_S (2.0s) and ONNX inference takes 8 ms (pushing post-infer clock past 2.0s),
+        #    the proactive extension (now >= roulade_until - 2*dt) prevents post-inference abort and finishes cleanly!
+        self.c.start_roulade()
+        self.finish_preparation()
+        wy_slow = math.radians(275.0) / 1.98
+        for k in range(99):
+            self.now += .02
+            self.feedback()
+            theta = math.radians(275.0) * ((k + 1) / 99.0)
+            self.c.filtered['grav'] = [math.sin(theta), 0.0, -math.cos(theta)]
+            self.c.filtered['gyro_rad'] = [0.0, wy_slow, 0.0]
+            self.c.step()
+        # Simulate 5 ms before 2.00s boundary + 8 ms ONNX inference latency
+        self.now += .015
+        self.feedback()
+        self.c.filtered['grav'] = [math.sin(math.radians(295.0)), 0.0, -math.cos(math.radians(295.0))]
+        self.c.filtered['gyro_rad'] = [0.0, 3.0, 0.0]
+        orig_roul_infer = self.c.roulade_policy.infer
+
+        def slow_roul_infer(*a, **kw):
+            self.now += .008
+            return orig_roul_infer(*a, **kw)
+
+        with patch.object(self.c.roulade_policy, 'infer', side_effect=slow_roul_infer):
+            self.c.step()
+        self.assertTrue(self.c.status()['roulade']['active'])
+        # Finish rising past 310° + hold calm upright for ROULADE_SETTLE_FRAMES (< 2.80s) -> completes cleanly!
+        for k in range(6):
+            self.now += .02
+            self.feedback()
+            theta = math.radians(305.0 + k * 8.0)
+            self.c.filtered['grav'] = [math.sin(theta), 0.0, -math.cos(theta)]
+            self.c.filtered['gyro_rad'] = [0.0, 8.0, 0.0]
+            self.c.step()
+        for _ in range(controller.ROULADE_SETTLE_FRAMES):
+            self.now += .02
+            self.feedback()
+            self.c.filtered['grav'] = [0.0, 0.0, -1.0]
+            self.c.filtered['gyro_rad'] = [0.0, 0.3, 0.0]
+            self.c.step()
+        self.assertFalse(self.c.status()['roulade']['active'])
+        self.assertEqual(self.c.status()['active_model'], 'xgoduck_walk.onnx')
+
+        # 3) Posture, symmetry, ankle flatness, and ankle velocity guards:
+        self.c.start_roulade()
+        self.finish_preparation()
+        wy_roll = math.radians(335.0) / 1.24
+        for k in range(62):
+            self.now += .02
+            self.feedback()
+            theta = math.radians(335.0) * ((k + 1) / 62.0)
+            self.c.filtered['grav'] = [math.sin(theta), 0.0, -math.cos(theta)]
+            self.c.filtered['gyro_rad'] = [0.0, wy_roll, 0.0]
+            self.c.step()
+        lhp_i, rhp_i = controller.ROULADE_HIP_PITCH_INDICES
+        lak_i, rak_i = controller.ROULADE_ANKLE_INDICES
+        # Asymmetric hips (Lhp=-40°, Rhp=+14° -> |Lhp+Rhp|=26° > 14°) must NOT hand off
+        for _ in range(controller.ROULADE_SETTLE_FRAMES):
+            self.now += .02
+            self.feedback()
+            self.c.filtered['grav'] = [0.0, 0.0, -1.0]
+            self.c.filtered['gyro_rad'] = [0.0, 0.2, 0.0]
+            angles = list(self.c.filtered['angles_deg'])
+            angles[lhp_i], angles[rhp_i] = -40.0, 14.0
+            self.c.filtered['angles_deg'] = angles
+            self.c.step()
+            self.assertTrue(self.c.status()['roulade']['active'])
+        # Cocked heels (Lak=+70°, Rak=-72°) must NOT hand off
+        for _ in range(controller.ROULADE_SETTLE_FRAMES):
+            self.now += .02
+            self.feedback()
+            self.c.filtered['grav'] = [0.0, 0.0, -1.0]
+            self.c.filtered['gyro_rad'] = [0.0, 0.2, 0.0]
+            angles = list(self.c.filtered['angles_deg'])
+            angles[lhp_i], angles[rhp_i] = -24.0, 22.0
+            angles[lak_i], angles[rak_i] = 70.0, -72.0
+            self.c.filtered['angles_deg'] = angles
+            self.c.step()
+            self.assertTrue(self.c.status()['roulade']['active'])
+        # Flat ankles whipping past HOME at -450 deg/s (> 120 deg/s) must NOT hand off
+        for _ in range(controller.ROULADE_SETTLE_FRAMES):
+            self.now += .02
+            self.feedback()
+            self.c.filtered['grav'] = [0.0, 0.0, -1.0]
+            self.c.filtered['gyro_rad'] = [0.0, 0.2, 0.0]
+            angles = list(self.c.filtered['angles_deg'])
+            angles[lhp_i], angles[rhp_i] = -24.0, 22.0
+            angles[lak_i], angles[rak_i] = 24.0, -24.0
+            self.c.filtered['angles_deg'] = angles
+            vels = list(self.c.filtered['vels_deg'])
+            vels[lak_i], vels[rak_i] = -450.0, 450.0
+            self.c.filtered['vels_deg'] = vels
+            self.c.step()
+            self.assertTrue(self.c.status()['roulade']['active'])
+        # Once hips, ankles, and joint velocities are all calm for ROULADE_SETTLE_FRAMES, hands off on final frame
+        for f in range(controller.ROULADE_SETTLE_FRAMES):
+            self.now += .02
+            self.feedback()
+            self.c.filtered['grav'] = [0.0, 0.0, -1.0]
+            self.c.filtered['gyro_rad'] = [0.0, 0.2, 0.0]
+            angles = list(self.c.filtered['angles_deg'])
+            angles[lhp_i], angles[rhp_i] = -24.0, 22.0
+            angles[lak_i], angles[rak_i] = 24.0, -24.0
+            self.c.filtered['angles_deg'] = angles
+            vels = list(self.c.filtered['vels_deg'])
+            vels[lak_i], vels[rak_i] = -25.0, 25.0
+            self.c.filtered['vels_deg'] = vels
+            self.c.step()
+            if f < controller.ROULADE_SETTLE_FRAMES - 1:
+                self.assertTrue(self.c.status()['roulade']['active'])
+        self.assertFalse(self.c.status()['roulade']['active'])
+        self.assertEqual(self.c.status()['active_model'], 'xgoduck_walk.onnx')
+
+    def test_command_acc_x_bias_ignores_pure_turn_and_slews_smoothly_on_vx(self):
+        self.make_motion(enabled=True, synchronized_clock=True)
+        self.c._imu_record = {'acc_offset_ms2': [0.0, 0.0, 0.0], 'gyro_zero_dps': [0.0, 0.0, 0.0]}
+        self.c.set_mode('policy')
+        self.now += .01
+        self.feedback()
+
+        # Pure in-place turning must NOT inject a fake pitch bias or step shock on release.
+        for wz in (1.0, -1.0, 0.02, 0.0):
+            self.c.command(twist=[0.0, 0.0, wz])
+            for _ in range(10):
+                self.now += .01
+                self.feedback()
+                self.assertEqual(self.c.filter.command_acc_x_bias_ms2, 0.0)
+
+        # Full forward vx ramps smoothly to +COMMAND_ACC_X_BIAS_MS2 without a single-frame step jump.
+        self.c.command(twist=[controller.COMMAND_ACC_X_BIAS_VX_FULL, 0.0, 0.0])
+        self.now += .01
+        self.feedback()
+        first = self.c.filter.command_acc_x_bias_ms2
+        self.assertAlmostEqual(first, controller.COMMAND_ACC_X_BIAS_RATE_MS3 * 0.01, places=5)
+        self.assertLess(first, controller.COMMAND_ACC_X_BIAS_MS2)
+        for _ in range(60):
+            self.now += .01
+            self.feedback()
+        self.assertAlmostEqual(self.c.filter.command_acc_x_bias_ms2, controller.COMMAND_ACC_X_BIAS_MS2, places=5)
+
+        # Instant release from full forward glides down at <= COMMAND_ACC_X_BIAS_RATE_MS3 instead of jumping.
+        self.c.command(twist=[0.0, 0.0, 0.0])
+        self.now += .01
+        self.feedback()
+        self.assertAlmostEqual(
+            self.c.filter.command_acc_x_bias_ms2,
+            controller.COMMAND_ACC_X_BIAS_MS2 - controller.COMMAND_ACC_X_BIAS_RATE_MS3 * 0.01,
+            places=5,
+        )
+        for _ in range(60):
+            self.now += .01
+            self.feedback()
+        self.assertEqual(self.c.filter.command_acc_x_bias_ms2, 0.0)
+
+        # Entering hold/non-walk resets temporary trim immediately.
+        self.c.command(twist=[-controller.COMMAND_ACC_X_BIAS_VX_FULL, 0.0, 0.0])
+        for _ in range(20):
+            self.now += .01
+            self.feedback()
+        self.assertLess(self.c.filter.command_acc_x_bias_ms2, 0.0)
+        self.c.set_mode('hold')
+        self.now += .01
+        self.feedback()
+        self.assertEqual(self.c.filter.command_acc_x_bias_ms2, 0.0)
 
 
 class HardwareCenterMigrationTest(unittest.TestCase):

@@ -85,6 +85,9 @@ class Application:
         self.mcp = None
         self.vision = None
         self._listen_timeout_task = None  # 倾听超时自动回待命任务
+        self._speaking_timeout_task = None  # 播报无音频看门狗任务
+        self._last_tts_audio_at = 0.0
+        self._mcp_inflight = 0
         self.aec_enabled = self._load_aec_state()  # 自动打断开关 (持久化)
         self.bound = None          # 服务器绑定状态 (OTA 探测), 供 UI 展示二维码
         self.status_callback = None  # 可选: (state, text) 供 UI 订阅
@@ -107,7 +110,12 @@ class Application:
         if self._closing:
             coroutine.close()
             return None
-        task = asyncio.ensure_future(coroutine)
+        try:
+            loop = self.loop if (self.loop is not None and not self.loop.is_closed()) else asyncio.get_running_loop()
+        except RuntimeError:
+            coroutine.close()
+            return None
+        task = loop.create_task(coroutine)
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
         return task
@@ -180,6 +188,7 @@ class Application:
         self.audio.input_downmix = self.config.get('input_downmix')
         self.audio.output_observer = self.config.get('output_observer')
         self.audio.output_reset_observer = self.config.get('output_reset_observer')
+        self.audio.on_output_stall = self.config.get('output_stall_observer')
         self.audio.on_audio_frame = self._on_capture_frame
         # 首次运行(无持久化状态)时以 config.enable_aec 为准 (缺省关闭), 之后小程序开关优先
         if not AEC_STATE_FILE.exists():
@@ -295,6 +304,7 @@ class Application:
             shared_input=self._shared_wake_capture,
             detection_context=self._wake_detection_context if self._wake_interrupt_enabled else None,
             threshold_for_context=threshold_for_context if playback_threshold is not None else None,
+            backend=ww_cfg.get("backend", "auto"),
         )
         if self.wakeword.is_available():
             self._resume_wakeword()
@@ -442,7 +452,6 @@ class Application:
         if self._closing or self.state != DeviceState.IDLE or self.protocol is None:
             return
         if self._chat_start_lock.locked():
-            self._resume_wakeword()
             return
         async with self._chat_start_lock:
             try:
@@ -613,9 +622,6 @@ class Application:
 
     async def _relisten_after_wake(self, protocol):
         generation, session_id = self._tts_generation, protocol.session_id
-        # The cleared answer still rings in the DAC/acoustic path. Keep AEC
-        # for the first uploaded sentence even when the switch is off.
-        self.audio.wake_echo_cancel = True
         frames = self._prepare_wake_buffer()
 
         def same_session():
@@ -623,8 +629,10 @@ class Application:
                     and protocol.is_audio_channel_opened())
 
         try:
-            # Drop the queued and device-buffered answer immediately. Delayed
-            # mic samples still contain its echo, so keep the render reference.
+            # Drop the queued and device-buffered answer immediately. When
+            # full-duplex AEC is on, keep the render reference for delayed tail
+            # samples; when AEC is off, output abort + wake cue + after_playback
+            # already isolate the next utterance without running AEC.
             self.audio.clear_play_queue(reset_aec=False)
             print("[app] 唤醒词打断播放", flush=True)
             cue_ready = self._start_wake_cue(frames)
@@ -662,27 +670,27 @@ class Application:
         previous_state = self.state
         self.state = state
         playback_wake = self._wake_interrupt_enabled and self.wakeword is not None
-        keep_wake_echo = (playback_wake and previous_state == DeviceState.SPEAKING
-                          and state == DeviceState.LISTENING and self._wake_buffer is not None)
         if playback_wake:
             self.audio.on_chat_wake_audio = self.wakeword.feed_pcm if state != DeviceState.IDLE else None
-            # TTS-time AEC follows the mini-program switch; wake itself listens
-            # to the raw near-end, so playback no longer forces AEC on.
-            self.audio.wake_echo_cancel = keep_wake_echo
+            self.audio.wake_echo_cancel = False
         if state != DeviceState.IDLE:
             self._pause_ambient()
             if self._shared_wake_capture:
                 self.audio.on_idle_audio = None
         print(f"[app] 状态: {state}")
         self._cancel_listen_timeout()
+        self._cancel_speaking_timeout()
         if state == DeviceState.LISTENING:
             # A full-duplex microphone still holds delayed samples of the last
             # rendered audio after the DAC drains. Keep their echo reference
             # across a normal reply boundary. An actual interruption or a
-            # playback timeout still uses the normal reset/flush path.
+            # playback timeout still uses the normal reset/flush path (except
+            # DTLN-AEC which keeps its 2.2 s ring history across barge-ins).
+            dtln_interrupted = (self.aborted
+                                and getattr(self.audio.aec, "backend", None) == "dtln_aec")
             preserve_reference = (previous_state == DeviceState.SPEAKING
-                                  and (self.audio.aec_enabled or keep_wake_echo)
-                                  and self.audio.is_playback_idle())
+                                  and self.audio.aec_enabled
+                                  and (self.audio.is_playback_idle() or dtln_interrupted))
             if previous_state == DeviceState.CONNECTING and self._wake_buffer is not None:
                 self.audio.clear_play_queue(clear_pcm=False, reset_aec=False)
             else:
@@ -690,17 +698,22 @@ class Application:
             self.audio.open_input()
             self.audio.set_capture_enabled(True)
             self._emit_emotion("listen")          # 同 Omni: LISTENING → listen
+            self._notify_status(DeviceState.LISTENING, "聆听中")
             # 倾听超过 60s 无结果 → 自动回待机 (服务端 VAD 失效/无人说话的兜底)
             self._listen_timeout_task = self._spawn(self._listen_timeout())
         elif state == DeviceState.SPEAKING:
             self._discard_wake_audio()
+            self._last_tts_audio_at = time.monotonic()
             if self.audio.aec_enabled or playback_wake:
                 self.audio.open_input()
                 self.audio.set_capture_enabled(True)
             else:
                 self.audio.set_capture_enabled(False)
+            self._notify_status(DeviceState.SPEAKING, "播报中")
+            self._speaking_timeout_task = self._spawn(self._speaking_timeout(self._tts_generation))
         elif state == DeviceState.CONNECTING:
             self._emit_emotion("thinking")
+            self._notify_status(DeviceState.CONNECTING, "连接中")
         elif state == DeviceState.IDLE:
             self._emit_emotion("neutral")         # 同 Omni: IDLE → neutral
 
@@ -708,6 +721,11 @@ class Application:
         if self._listen_timeout_task and not self._listen_timeout_task.done():
             self._listen_timeout_task.cancel()
         self._listen_timeout_task = None
+
+    def _cancel_speaking_timeout(self):
+        if self._speaking_timeout_task and not self._speaking_timeout_task.done():
+            self._speaking_timeout_task.cancel()
+        self._speaking_timeout_task = None
 
     async def _listen_timeout(self):
         """倾听超过 60 秒仍未进入下一状态 → 自动结束会话回待机"""
@@ -718,6 +736,36 @@ class Application:
         if self.state == DeviceState.LISTENING:
             print("[app] 倾听超过 60s, 自动回待机")
             await self.stop_chat()
+
+    async def _speaking_timeout(self, generation):
+        """播报态长时间无音频到达且声卡已空闲 (如云端 TTS 异常未发 tts:stop) → 自动恢复倾听"""
+        timeout = float(self.config.get("speaking_no_audio_timeout_s", 15.0))
+        if timeout <= 0:
+            return
+        try:
+            while not self._closing and self.state == DeviceState.SPEAKING and generation == self._tts_generation:
+                elapsed = time.monotonic() - self._last_tts_audio_at
+                wait = max(0.05, min(1.0, timeout - elapsed)) if self._mcp_inflight == 0 else min(0.5, timeout)
+                await asyncio.sleep(wait)
+                if (self._closing or self.state != DeviceState.SPEAKING
+                        or self.aborted or generation != self._tts_generation):
+                    return
+                if self._mcp_inflight > 0 or not self.audio.is_playback_idle():
+                    self._last_tts_audio_at = time.monotonic()
+                    continue
+                if time.monotonic() - self._last_tts_audio_at >= timeout:
+                    print(f"[app] 播报超过 {timeout:.0f}s 无音频到达, 自动恢复倾听", flush=True)
+                    if self.keep_listening and self.protocol and self.protocol.is_audio_channel_opened():
+                        await self.protocol.send_start_listening(ListeningMode.AUTO_STOP)
+                        if (self._closing or self.state != DeviceState.SPEAKING
+                                or self.aborted or generation != self._tts_generation):
+                            return
+                        self._set_state(DeviceState.LISTENING)
+                    else:
+                        self._back_to_idle()
+                    return
+        except asyncio.CancelledError:
+            return
 
     def _emit_emotion(self, emotion):
         """表情事件 → UI (由服务器 llm/tts/alert 消息或状态切换触发)"""
@@ -800,6 +848,7 @@ class Application:
 
     def _on_incoming_audio(self, payload, timestamp):
         if not self._closing and self.state == DeviceState.SPEAKING and not self.aborted:
+            self._last_tts_audio_at = time.monotonic()
             self.audio.write_opus(payload)
 
     def _on_incoming_json(self, data):
@@ -816,7 +865,9 @@ class Application:
                 # 播报中收到 STT = 服务端 VAD 已确认打断, 立即清掉残余 TTS 音频
                 # (打断发生到服务端停发 TTS 有 RTT 窗口, 队列里会残留几百毫秒)
                 if self.state == DeviceState.SPEAKING and not self.aborted:
-                    self.audio.clear_play_queue()
+                    keep_dtln_ref = (self.audio.aec_enabled
+                                     and getattr(self.audio.aec, "backend", None) == "dtln_aec")
+                    self.audio.clear_play_queue(reset_aec=not keep_dtln_ref)
                 # 同 Omni: 收到 STT 识别结果, 聆听中切思考表情
                 if self.state == DeviceState.LISTENING:
                     self._emit_emotion("thinking")
@@ -852,8 +903,14 @@ class Application:
         method = payload.get("method", "?") if isinstance(payload, dict) else "?"
         msg_id = payload.get("id") if isinstance(payload, dict) else None
         print(f"[app] MCP 请求: {method}")
-        reply = await self.mcp.handle_message_async(
-            payload, self.loop.run_in_executor)
+        self._mcp_inflight += 1
+        self._last_tts_audio_at = time.monotonic()
+        try:
+            reply = await self.mcp.handle_message_async(
+                payload, self.loop.run_in_executor)
+        finally:
+            self._mcp_inflight = max(0, self._mcp_inflight - 1)
+            self._last_tts_audio_at = time.monotonic()
         if reply is not None and self.protocol:
             ok = await self.protocol.send_mcp_message(reply)
             # 诊断: 应答是否真的发出去 (排查工具结果不回导致服务端卡死)
@@ -884,7 +941,9 @@ class Application:
         started = time.monotonic()
         self.aborted = True
         self._tts_generation += 1
-        self.audio.clear_play_queue()  # Also abort the PCM already queued in ALSA.
+        keep_dtln_ref = (self.audio.aec_enabled
+                         and getattr(self.audio.aec, "backend", None) == "dtln_aec")
+        self.audio.clear_play_queue(reset_aec=not keep_dtln_ref)  # Also abort the PCM already queued in ALSA.
         if self.keep_listening and self.protocol.is_audio_channel_opened():
             # The server is already collecting the interruption. Do not send
             # another abort/listen:start that resets its VAD/preroll mid-phrase.
@@ -901,11 +960,16 @@ class Application:
         if state == "start":
             self._tts_generation += 1
             self.aborted = False
+            self._last_tts_audio_at = time.monotonic()
             # 只清未解码的 opus 残留, 保留刚入队的提示音 (send.wav 等)
             self.audio.clear_play_queue(clear_pcm=False,
                                         reset_aec=not self.audio.aec_enabled)
             if self.state in (DeviceState.IDLE, DeviceState.LISTENING):
                 self._set_state(DeviceState.SPEAKING)
+            elif self.state == DeviceState.SPEAKING:
+                self._cancel_speaking_timeout()
+                self._speaking_timeout_task = self._spawn(
+                    self._speaking_timeout(self._tts_generation))
             # 部分服务器在 tts start 中携带 emotion (xiaozhi 协议)
             emotion = data.get("emotion")
             if isinstance(emotion, str) and emotion:
@@ -923,6 +987,7 @@ class Application:
                 self.audio.stop_plc()
                 self._spawn(self._wait_tts_playback_done(self._tts_generation))
         elif state == "sentence_start":
+            self._last_tts_audio_at = time.monotonic()
             text = data.get("text", "")
             if text:
                 print(f"[app] << 助手: {text}")
@@ -1252,6 +1317,7 @@ class Application:
         self._discard_wake_audio()
         self._ota_stop.set()
         self._cancel_listen_timeout()
+        self._cancel_speaking_timeout()
         tasks = list(self._tasks)
         for task in tasks:
             task.cancel()

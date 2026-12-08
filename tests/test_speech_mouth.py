@@ -511,6 +511,16 @@ class MouthMotionTest(unittest.TestCase):
         self.assertEqual(self.c.mouth, MIN_DEGREES)
         self.assertIsNone(self.access.action)
 
+    def test_gamepad_special_action_overrides_speech_mouth(self):
+        self.submit([[self.f.now + .05, 18.], [self.f.now + .25, 24.]])
+        self.f.advance(.06)
+        self.assertEqual(self.c.mouth, 18.)
+        self.access.gamepad_action('roulade')
+        self.assertEqual(self.c.mouth, MIN_DEGREES)
+        self.assertFalse(self.access.state()['tts_mouth']['active'])
+        self.f.advance(.25)
+        self.assertEqual(self.c.mouth, MIN_DEGREES)
+
 
 class MouthApplicationTest(unittest.TestCase):
     def app(self, enabled=True):

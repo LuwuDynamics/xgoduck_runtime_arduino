@@ -12,7 +12,7 @@ def application_type(base, runtime):
     class DuckApplication(base):
         def __init__(self, config):
             super().__init__(config)
-            self.aec_enabled = bool(config.get('enable_aec', False))
+            self.aec_enabled = bool(config.get('enable_aec', True))
             self.duck_sounds = DuckSoundPlayer(self, getattr(runtime, 'config', None))
 
         def _get_volume(self):
@@ -142,6 +142,9 @@ def application_type(base, runtime):
             runtime.config.update({'language': code})
             # Runtime reopens the session. A preset region keeps its wake phrase.
             return 'Language set to: ' + ('zh-CN' if code == 'cn' else 'en-US')
+
+        def apply_aec_enabled(self, enable):
+            return super().mcp_set_aec(enable)
 
         def mcp_set_aec(self, enable):
             result = super().mcp_set_aec(enable)

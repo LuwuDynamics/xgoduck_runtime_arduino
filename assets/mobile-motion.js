@@ -19,6 +19,10 @@
   let robot = null, gamepadActive = false, sequence = 0, gesture = null, pending = null, notice = null, noticeTimer;
   let rollerBusy = false, rollerRevision = 0;
   const deadzone = value => Math.abs(value) <= .15 ? 0 : value;
+  const motionRanges = {
+    walk:{forward:.2, backward:.2, strafe:.3, yaw:1, keyboard:[.2, .15, .5]},
+    roller:{forward:.4, backward:.4, strafe:0, yaw:.45, keyboard:[.4, 0, .45]}
+  };
 
   async function send(kind, twist, rollerRelease = false) {
     const drive = kind === 'begin' || kind === 'drive';
@@ -153,7 +157,7 @@
   function startGesture(source) {
     if (!gesture) {
       gesture = {twist:[0,0,0], started:false, busy:false,
-        timer:setInterval(drive, robot?.roller?.enabled ? 50 : 75)};
+        timer:setInterval(drive, 50)};
     }
     gesture.source = source;
   }
@@ -173,12 +177,19 @@
     if (current.busy) return;
     current.busy = true;
     const [move,turn] = sticks, roller = robot?.roller?.enabled === true;
-    const target = [deadzone(move.y) * (roller ? .4 : .15), roller ? 0 : -deadzone(move.x) * .3,
-      -deadzone(turn.x) * (roller ? .45 : 1)];
+    const limits = motionRanges[roller ? 'roller' : 'walk'];
+    const key = (pos, neg) => Number(heldKeys.has(pos)) - Number(heldKeys.has(neg));
+    const forward = deadzone(move.y);
+    const target = current.source === 'keyboard'
+      ? [key('KeyW','KeyS') * limits.keyboard[0],
+         key('KeyA','KeyD') * limits.keyboard[1],
+         key('KeyQ','KeyE') * limits.keyboard[2]]
+      : [forward * (forward < 0 ? limits.backward : limits.forward),
+         roller ? 0 : -deadzone(move.x) * limits.strafe,
+         -deadzone(turn.x) * limits.yaw];
     const rollerRelease = !current.source || (roller && current.started && !target.some(Boolean)
       && Boolean(current.twist[0] || current.finishing));
     current.twist = target.map((value, i) => {
-      if (!roller) return value === 0 ? 0 : current.twist[i] + .35 * (value - current.twist[i]);
       const next = .75 * current.twist[i] + .25 * value;
       return value === 0 && Math.abs(next) < .001 ? 0 : next;
     });
@@ -250,9 +261,10 @@
 
   function keyboardSticks() {
     const axis = (positive, negative) => Number(heldKeys.has(positive)) - Number(heldKeys.has(negative));
-    const x = robot?.roller?.enabled ? 0 : axis('KeyD','KeyA');
+    const roller = robot?.roller?.enabled === true;
+    const x = roller ? 0 : axis('KeyD','KeyA') * .5;
     positionStick(sticks[0], x, axis('KeyW','KeyS'));
-    positionStick(sticks[1], axis('KeyE','KeyQ'), 0);
+    positionStick(sticks[1], axis('KeyE','KeyQ') * (roller ? 1 : .5), 0);
     for (const stick of sticks) stick.pad.classList.toggle('is-held', !!(stick.x || stick.y));
     drive();
   }

@@ -17,12 +17,14 @@ HARNESS = r'''
 static uint32_t nowUs = 1;
 static uint32_t micros() { return nowUs; }
 static void delay(unsigned ms) { nowUs += ms * 1000; }
+static void delayMicroseconds(unsigned us) { nowUs += us; }
 enum Reading { Gravity, GyroOnly, Zero, ReadError };
 static std::vector<Reading> inputs;
-static unsigned reads = 0, resets = 0;
+static unsigned reads = 0, resets = 0, ahbClockGatingDisables = 0, lockReads = 0;
 struct {
     uint8_t reg = 0, registers[256] = {};
     unsigned writeCount = 0;
+    bool locked = false;
     void begin() {}
     void setClock(unsigned) {}
     void beginTransmission(uint8_t) { writeCount = 0; }
@@ -32,19 +34,39 @@ struct {
             registers[reg] = value;
             if (reg == 0x60 && value == 0xb0) {
                 ++resets;
+                locked = false;
                 registers[0x4d] = 0x80;
+                registers[0x2d] = 0x00;
+            } else if (reg == 0x0a && value == 0x12) {
+                assert(registers[0x09] == 0x80 && registers[0x0b] == 0x01);
+                ++ahbClockGatingDisables;
+                registers[0x2d] |= 0x80;
+            } else if (reg == 0x0a && value == 0x00) {
+                registers[0x2d] &= (uint8_t)~0x80;
+            } else if (reg == 0x08 && value == 0x83) {
+                registers[0x2d] = 0x01; // SyncSample Avail=1 once sensors are enabled.
             }
         }
     }
     int endTransmission(bool = true) { return 0; }
     int requestFrom(int, int len) {
-        if (reg == 0x35) {
+        if (reg == 0x2d) {
+            if ((registers[0x08] & 0x80) && (registers[0x2d] & 0x01) && !locked) {
+                locked = true;
+                ++lockReads;
+            }
+        } else if (reg == 0x35) {
             assert(len == 12 && reads < inputs.size());
+            assert(locked);
+            assert(registers[0x03] == 0x24 && registers[0x04] == 0x64 &&
+                   registers[0x06] == 0x55 && registers[0x08] == 0x83);
             Reading value = inputs[reads++];
             if (value == ReadError) return 0;
             for (int i = 0; i < 12; ++i) registers[reg+i] = 0;
-            if (value == Gravity) registers[reg+1] = 0x40;
+            if (value == Gravity) registers[reg+1] = 0x10; // 4096 LSB = 1 g at +-8 g.
             if (value == GyroOnly) registers[reg+11] = 1;
+            locked = false;
+            registers[0x2d] = 0x01;
         }
         return len;
     }
@@ -110,6 +132,7 @@ int main() {
     for (unsigned i = 49; i <= 54; ++i) assert(!results[i].imu.sample.ok);
     assert(results.back().imu.sample.ok && results.back().resets == 3);
     assert(results.back().imu.zeroResets == 1);
+    assert(ahbClockGatingDisables == 3 && lockReads > 0);
 }
 '''
 

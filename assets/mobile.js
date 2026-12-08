@@ -1,6 +1,6 @@
 (() => {
   const $=id=>document.getElementById(id), t=window.DuckI18n.t;
-  let media=null,robot=null,gamepad=null,streaming=false,cameraBusy=false,lightBusy=false,mediaBusy=false,usbBusy=false;
+  let media=null,robot=null,gamepad=null,streaming=false,cameraBusy=false,lightBusy=false,mediaBusy=false,usbBusy=false,padBusy=false;
   let volumeDirty=false,volumeSaving=false,pendingVolume=null;
   let live=null,wake=null,noticeTimer=null,audioContext=null,mediaRevision=0,usbRevision=0,activePanel='quick',speakerTesting=false;
   let audioState='listenIdle',audioValues={};
@@ -13,7 +13,7 @@
   const deviceOptions=$('deviceOptions'),additionalActions=$('additionalActions'),intercom=$('intercom');
   const displayDialog=$('displayDialog'),deviceToolsDialog=$('deviceToolsDialog'),actionsDialog=$('actionsDialog');
   const depthDialog=$('depthDialog'),depthLayer=document.querySelector('.tof-layer'),tofPanel=$('tofPanel');
-  const usbButtons=[$('usbHostQuick'),$('usbHost')];
+  const usbButtons=[$('usbHostQuick'),$('usbHost')],padControl=$('padControl');
   const dialog=$('config'),volumeButton=$('speakerVolume'),volumeSlider=$('volume'),volumeStatus=$('volumeStatus');
   $('applyVolume')?.remove(); // An older cached page may still contain this button.
   // Port 80 opens the cockpit; the original desktop page stays on port 9527.
@@ -27,6 +27,10 @@
     '补光灯状态没有生效，请重试。':'lightNotApplied',
     '无法确认补光灯状态。':'lightNotConfirmed',
     '当前摄像头不支持补光灯控制。':'lightUnsupported',
+    'Center the sticks and release all buttons before enabling control.':'gamepadCentreFirst',
+    'Exit calibration or servo setup first.':'gamepadExitSetup',
+    'Finish or cancel button binding first.':'gamepadBindFinish',
+    'Connect a supported gamepad first.':'gamepadMissing',
     'Failed to fetch':'connectionFailed','Load failed':'connectionFailed'
   };
   const message=error=>{const text=error?.message||String(error||'');return errorKeys[text]?t(errorKeys[text]):text||t('requestFailed');};
@@ -60,7 +64,17 @@
     $('videoStats').textContent=cam?.running&&cam.ready?t('cameraLive',{fps:previewFps}):t(cam?.running?'cameraStarting':'cameraOff');
     $('robotMode').textContent=robot?(modeKeys[robot.mode]?t(modeKeys[robot.mode]):robot.mode):t('disconnected');
     $('telemetry').textContent=robot?t('feedback',{hz:Number(robot.feedback_hz||0).toFixed(0),torque:t(robot.enabled?'torqueOn':'torqueOff')}):t('waitingFeedback');
-    $('padLink').textContent=t(gamepad?.input?.connected?(gamepad.control?.enabled?'gamepadActive':'gamepadReady'):'gamepadMissing');
+    const padConnected=!!gamepad?.input?.connected,padEnabled=!!gamepad?.control?.enabled;
+    $('padLink').textContent=t(padConnected?(padEnabled?'gamepadActive':'gamepadReady'):'gamepadMissing');
+    if(padControl){
+      padControl.hidden=!padConnected&&!padEnabled;
+      padControl.disabled=padBusy||(!padEnabled&&(!padConnected||!!gamepad?.control?.learning));
+      padControl.setAttribute('aria-checked',String(padEnabled));
+      padControl.textContent=t(padBusy?(padEnabled?'gamepadStopping':'gamepadStarting'):padEnabled?'gamepadStop':'gamepadStart');
+      const padHint=t(padEnabled?'gamepadStopHint':'gamepadStartHint');
+      padControl.title=padHint;
+      padControl.setAttribute('aria-label',padHint);
+    }
     $('snapshot').disabled=!cam?.ready||!cam?.running;
     cameraControls.dataset.state=cam?.running?'running':cam?.available?'ready':'unavailable';
     $('startCamera').disabled=controlsBusy||!cam?.available||cam.running;
@@ -273,7 +287,7 @@
     const doc=$('settingsFrame').contentDocument;if(!doc?.body)return;
     syncGamepadLanguage();
     if(activePanel==='gamepad')window.DuckRemoteNotice?.bindButton(doc.getElementById('enable'));
-    const style=doc.createElement('style');style.textContent='header{display:none!important}main{padding:8px 14px!important;max-width:100%!important}section{margin-top:10px!important}.audio-grid{grid-template-columns:1fr!important}body{font-size:14px}.servo-grid{overflow:auto}';doc.head.append(style);doc.querySelectorAll('a').forEach(link=>link.target='_top');
+    const style=doc.createElement('style');style.textContent='header,.usb-settings{display:none!important}main{padding:8px 14px!important;max-width:100%!important}section{margin-top:10px!important}.audio-grid{grid-template-columns:1fr!important}body{font-size:14px}.servo-grid{overflow:auto}';doc.head.append(style);doc.querySelectorAll('a').forEach(link=>link.target='_top');
   }catch{}};
   async function switchUsb(){
     if(usbBusy||!gamepad?.usb?.available)return;
@@ -282,6 +296,21 @@
     catch(error){notify(message(error));}finally{usbBusy=false;render();}
   }
   usbButtons.forEach(button=>button.onclick=switchUsb);
+  async function toggleGamepadControl(){
+    if(padBusy)return;
+    const next=!gamepad?.control?.enabled;
+    if(next&&!gamepad?.input?.connected)return;
+    if(next&&window.DuckRemoteNotice&&!window.DuckRemoteNotice.allow())return;
+    padBusy=true;usbRevision++;render();
+    try{
+      const data=await api('gamepad/control',{enabled:next});
+      gamepad=usbBusy?{...data,usb:gamepad?.usb}:data;
+      window.DuckMotion.update(robot,gamepad?.control?.enabled===true,window.DuckMotion.revision);
+      notify('');
+    }catch(error){notify(message(error));}
+    finally{padBusy=false;usbRevision++;render();}
+  }
+  if(padControl)padControl.onclick=toggleGamepadControl;
   volumeButton?.addEventListener('click',()=>{
     deviceToolsDialog.close();
     settings();
@@ -399,6 +428,13 @@
   window.addEventListener('pagehide',leave);
   window.addEventListener('duck-languagechange',()=>{notify('');render();syncGamepadLanguage();});
   window.addEventListener('duck-tof-layout',render);
+  window.addEventListener('message',event=>{
+    if(event.origin!==location.origin||event.data?.type!=='duck-gamepad-state'||!event.data.state)return;
+    gamepad=usbBusy?{...event.data.state,usb:gamepad?.usb}:event.data.state;
+    if(!usbBusy)usbRevision++;
+    window.DuckMotion.update(robot,gamepad?.control?.enabled===true,window.DuckMotion.revision);
+    render();
+  });
   function layout(){
     const root=$('cockpit');
     root.style.setProperty('--hud-top',topHud.offsetHeight+'px');
@@ -437,7 +473,7 @@
         media=results[1].status==='fulfilled'?results[1].value:null;
         window.DuckBinding?.updateCameraAvailability(media?.camera?.available===true&&!document.hidden);
       }
-      if(!usbBusy&&usbSnapshot===usbRevision)gamepad=results[2].status==='fulfilled'?results[2].value:null;
+      if(!usbBusy&&!padBusy&&usbSnapshot===usbRevision)gamepad=results[2].status==='fulfilled'?results[2].value:null;
       window.DuckMotion.update(robot,gamepad?.control?.enabled===true,motionSnapshot);
       render();
     }finally{setTimeout(poll,1500);}

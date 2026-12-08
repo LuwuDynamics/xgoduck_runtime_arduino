@@ -416,7 +416,8 @@ function refreshJoint(prefix,id){
   const blocked=jointBlockReason(id), index=MOTOR_IDS.indexOf(id);
   $(prefix+'-start').disabled=Boolean(blocked);
   $(prefix+'-unload').hidden=active&&!calibrationHolding();
-  const value=jointOnline(id)?robotStatus.raw_pos?.[index]:null;
+  const validPos=!Array.isArray(robotStatus?.servo_ids)||robotStatus.servo_ids.includes(id);
+  const value=jointOnline(id)&&validPos?robotStatus.raw_pos?.[index]:null;
   $(prefix+'-encoder').textContent=Number.isFinite(value)?t('encoder',{value}):'';
   const status=prefix+'-status';
   if(centeringId===id&&active)renderStatus(status,t('jointWorking',{id}));

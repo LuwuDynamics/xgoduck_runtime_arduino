@@ -145,6 +145,18 @@ assert(!readServoGains(10,kp,kd) && Serial1.writes==1);
 uint16_t setupPos=0;
 Serial1.reply=statusPacket(10,0,{1,8,0,0,0,0,85}); Serial1.dropReplies=1;
 assert(readServoPresent(10,setupPos,false,SETUP_READ_ATTEMPTS) && setupPos==2049);
+Serial1.echo=false; Serial1.dropReplies=0;
+for (uint16_t rawOutOfRange : {static_cast<uint16_t>(4200), static_cast<uint16_t>(0x8064)}) {
+  const uint8_t lo=static_cast<uint8_t>(rawOutOfRange & 0xFF), hi=static_cast<uint8_t>(rawOutOfRange >> 8);
+  const uint16_t prevFb=motors[0].fbPos;
+  Serial1.reply=statusPacket(10,0,{lo,hi,0,0,0,0,85});
+  Serial1.writes=0;
+  assert(!readServoPresent(10,setupPos,false,SETUP_READ_ATTEMPTS) && Serial1.writes==SETUP_READ_ATTEMPTS);
+  assert(motors[0].fbPos==prevFb);
+  Serial1.writes=0;
+  assert(readServoPresentRaw(10,setupPos,SETUP_READ_ATTEMPTS) && setupPos==rawOutOfRange && Serial1.writes==1);
+  assert(motors[0].fbPos==prevFb);
+}
 }
 ''')
     subprocess.run(['c++','-std=c++11','-I'+td,'-I'+str(root/'sketch'),str(p/'test.cpp'),'-o',str(p/'test')],check=True)

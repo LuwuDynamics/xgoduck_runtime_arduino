@@ -306,6 +306,7 @@ class SpeechMouthMotion:
                 or status.get('fault_hold')
                 or not feedback_ready(status, (MOUTH_ID,)) or not self.link_ready(status)
                 or c.pick_active or bool(c.roulade_until)
+                or (status.get('action_preparation') or {}).get('active')
                 or any((status.get(name) or {}).get('active') for name in ('sitstand', 'left_kick', 'right_kick'))
                 or (status.get('recovery') or {}).get('phase') != 'walk'):
             self.override(feedback_problem(status, (MOUTH_ID,)) or 'body unavailable or special action owns mouth')

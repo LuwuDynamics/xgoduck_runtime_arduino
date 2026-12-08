@@ -55,9 +55,10 @@ python3 "$app_root/tools/prepare-ai-native.py"
 support_dir=/usr/local/lib/xgoduck-ai-support
 install -d -m 0755 "$support_dir"
 install -m 0644 "$app_root/python/vendor/luwu_os/LICENSE" "$support_dir/LICENSE-luwu-os"
-for file in server.py input_reader.py unitree_remote.py usb_role.py; do
+for file in server.py input_reader.py bluez_config.py gamecontrollerdb.txt unitree_remote.py usb_role.py; do
     install -m 0644 "$app_root/tools/gamepad/$file" "$support_dir/$file"
 done
+python3 "$support_dir/bluez_config.py"
 for file in ai_server.py audio_caps.py blufi.py provisioning.py usb_prepare.py sketch_cache.py release_firmware.py; do
     install -m 0644 "$app_root/tools/ai-support/$file" "$support_dir/$file"
 done
@@ -104,6 +105,10 @@ from install_config import write_units
 write_units(root, cloud_id)
 PY
 systemctl daemon-reload
+if [ -w /sys/devices/system/cpu/cpufreq/policy0/scaling_min_freq ]; then
+    printf 'w /sys/devices/system/cpu/cpufreq/policy0/scaling_min_freq - - - - 1305600\n' > /etc/tmpfiles.d/xgoduck-cpufreq.conf
+    systemd-tmpfiles --create /etc/tmpfiles.d/xgoduck-cpufreq.conf || true
+fi
 # Retire the previous Duck boot policies before enabling USB detection.
 for unit in duck-gamepad.service duck-usb-device.service duck-usb-host.service \
             xgoduck-ai-usb-host.service xgoduck-ai-usb-device.service; do

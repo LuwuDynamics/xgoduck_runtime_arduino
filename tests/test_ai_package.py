@@ -14,6 +14,17 @@ spec.loader.exec_module(packager)
 
 
 class PackageTest(unittest.TestCase):
+    def test_exclude_local_deployment_and_experiment_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            keep = ['python/xgoduck_roulade.onnx', 'python/xgoduck_sitstand.onnx']
+            for name in keep + ['python/xgoduck_roulade_clean.onnx', 'python/xgoduck_sitstand_v6.onnx',
+                                'tools/deploy_clean_roulade.py']:
+                file = root / name
+                file.parent.mkdir(exist_ok=True)
+                file.touch()
+            self.assertEqual([p.relative_to(root).as_posix() for p in packager.selected(root)], keep)
+
     def test_generated_app_preserves_assets_and_excludes_private_state(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

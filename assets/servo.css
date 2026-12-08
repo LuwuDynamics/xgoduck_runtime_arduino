@@ -120,14 +120,15 @@
   .protection-readings th, .protection-readings td { padding-inline: 6px; }
 }
 
-#joint-pose-guide { padding: 0; margin: 8px 0 0; background: transparent; border: 0; }
-#joint-pose-guide summary { width: fit-content; font-size: 13px; color: #8ce2cc; cursor: pointer; }
+#midpoint-settings, #joint-pose-guide { padding: 0; margin: 8px 0 0; background: transparent; border: 0; }
+#midpoint-settings summary { width: fit-content; font-size: 13px; color: #8ce2cc; cursor: pointer; }
 #joint-pose-image { display: block; width: min(100%, 260px); height: auto; margin-top: 8px; border-radius: 8px; }
 .gains-readback dl, .gains-readback dl > div { display: flex; align-items: baseline; flex-wrap: wrap; }
 .gains-readback dl { gap: 4px 16px; margin: 0; }
 .gains-readback dl > div { gap: 6px; }
 .gains-readback dt { font-size: 13px; color: #b8c9d6; }
 .gains-readback dd { margin: 0; color: #8ce2cc; font: 600 15px monospace; }
+.gains-readback dd[data-state=out-of-range] { color: #f4c373; }
 
 .servo-scan-header { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; gap: 10px; }
 #scan-help { padding: 7px 12px; color: #8ce2cc; background: transparent; font-size: 14px; }

@@ -106,6 +106,7 @@ class MqttUdpProtocol:
         self._udp_channel_open = False
 
         self._last_incoming_time = 0.0
+        self._idle_close_scheduled = False
         self._last_packet_ts = None   # 上一有效音频包的报文 timestamp (诊断用)
         self._last_packet_at = 0.0    # 上一有效音频包的实际到达时刻
 
@@ -318,6 +319,16 @@ class MqttUdpProtocol:
             return False
         if self._last_incoming_time and \
                 time.time() - self._last_incoming_time > CHANNEL_IDLE_TIMEOUT_S:
+            if (not self._idle_close_scheduled and not self._closing
+                    and self.loop is not None and not self.loop.is_closed()):
+                self._idle_close_scheduled = True
+                print(f"[protocol] 音频通道超过 {CHANNEL_IDLE_TIMEOUT_S}s 无下行数据, 关闭通道")
+                try:
+                    self.loop.call_soon_threadsafe(
+                        lambda: asyncio.ensure_future(
+                            self.close_audio_channel(send_goodbye=False)))
+                except RuntimeError:
+                    pass
             return False
         return True
 
@@ -381,6 +392,8 @@ class MqttUdpProtocol:
             return False
 
         self._udp_channel_open = True
+        self._last_incoming_time = time.time()
+        self._idle_close_scheduled = False
 
         # 新会话开始: 重置供数诊断基准 (否则会把跨会话间隔误判为供数异常)
         self._last_packet_ts = None
@@ -433,6 +446,7 @@ class MqttUdpProtocol:
     async def close_audio_channel(self, send_goodbye=True):
         was_open = self._udp_channel_open
         self._udp_channel_open = False
+        self._idle_close_scheduled = False
         if self._transport:
             try:
                 self._transport.close()

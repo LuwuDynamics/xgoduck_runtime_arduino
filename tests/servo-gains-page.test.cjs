@@ -97,7 +97,8 @@ async function setup(t,viewport={width:1100,height:900},locale='en-US',control=f
       const saved=action==='read';
       if(saved?state.failSaved:state.failRuntime)return reply({detail:'servo reply timeout'},400);
       const [kp,kd]=state.servos[id][saved?'saved':'runtime'];
-      return reply({op:saved?6:12,target_id:id,ok:true,raw_pos:2047,kp:!saved&&state.invalidRuntime?null:kp,kd});
+      const rawPos='rawPos' in state?state.rawPos:2047;
+      return reply({op:saved?6:12,target_id:id,ok:true,raw_pos:rawPos,kp:!saved&&state.invalidRuntime?null:kp,kd});
     }
     return reply({detail:'Unexpected operation'},400);
   });
@@ -484,6 +485,11 @@ test('Assembly IDs point inside one physical servo case each, with feet and beak
 test('Installation diagram follows the selected housing and clears for an unassigned ID',async t=>{
   const {page}=await setup(t);
   const guide=page.locator('#joint-pose-guide'), image=guide.locator('img');
+  assert.equal(await page.locator('#midpoint-settings').evaluate(el=>el.open),false);
+  assert.equal(await page.locator('#reset-mid').isVisible(),false);
+  assert.equal(await page.locator('#set-id-hint').isVisible(),true);
+  await page.locator('#midpoint-settings > summary').click();
+  assert.equal(await page.locator('#reset-mid').isVisible(),true);
   assert.equal(await guide.isVisible(),false);
   await page.locator('#joint-groups [data-id="14"]').click();
   await guide.locator('summary').click();
@@ -758,4 +764,36 @@ test('Chinese locale translates navigation, scan progress and runtime readback f
   assert.match(await page.locator('#message').textContent(),/读取运行值失败。等待舵机指令回包超时/);
   assert.equal(state.calls.filter(call=>call.path==='/api/servo').length,servoCommands);
   assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
+});
+
+test('Out-of-range or unavailable encoder readings still display saved and runtime KP/KD',async t=>{
+  const {page,state}=await setup(t,{width:320,height:844},'zh-CN');
+  state.rawPos=0x8064;
+  await select(page,0);
+  assert.deepEqual(await values(page),['5','10','7','19']);
+  assert.equal(await page.locator('#gains-status').getAttribute('data-state'),'different');
+  assert.equal(await page.locator('#read-position').getAttribute('data-state'),'out-of-range');
+  assert.equal(await page.locator('#read-position').textContent(),'-100（超出 0–4095）');
+  assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
+
+  const beforeLangSwitch=state.calls.filter(call=>call.path==='/api/servo').length;
+  await page.getByRole('button',{name:'Switch to English'}).click();
+  assert.equal(await page.locator('#read-position').textContent(),'-100 (out of 0–4095)');
+  assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
+  await page.getByRole('button',{name:'切换为中文'}).click();
+  assert.equal(await page.locator('#read-position').textContent(),'-100（超出 0–4095）');
+  assert.equal(state.calls.filter(call=>call.path==='/api/servo').length,beforeLangSwitch);
+
+  state.rawPos=4200;
+  await read(page);
+  assert.deepEqual(await values(page),['5','10','7','19']);
+  assert.equal(await page.locator('#read-position').getAttribute('data-state'),'out-of-range');
+  assert.equal(await page.locator('#read-position').textContent(),'4200（超出 0–4095）');
+
+  state.rawPos=null;
+  await read(page);
+  assert.deepEqual(await values(page),['5','10','7','19']);
+  assert.equal(await page.locator('#gains-status').getAttribute('data-state'),'different');
+  assert.equal(await page.locator('#read-position').getAttribute('data-state'),null);
+  assert.equal(await page.locator('#read-position').textContent(),'—');
 });

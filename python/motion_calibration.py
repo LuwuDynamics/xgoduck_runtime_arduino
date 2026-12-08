@@ -249,6 +249,18 @@ class AppController(Controller):
         # Do not hold the controller lock across ONNX or invert policy_lock.
         return super().step()
 
+    def lease_status(self):
+        with self.lock:
+            result = super().lease_status()
+            result['arming'] = self._arm_deadline is not None and result.get('enabled') is not True
+            if self._imu_load_failed:
+                result['last_error'] = IMU_LOAD_ERROR
+        if self.forward_avoidance is not None:
+            result['obstacle_avoidance'] = self.forward_avoidance.status()
+        if self._needs_centering and not result['last_error']:
+            result['last_error'] = self._center_message()
+        return result
+
     def status(self):
         with self.lock:
             result = super().status()

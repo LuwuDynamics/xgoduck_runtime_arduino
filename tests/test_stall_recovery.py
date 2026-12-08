@@ -37,7 +37,7 @@ class MotionFeedbackCase(unittest.TestCase):
         self.now += .02
         us = self.seq * 20000
         self.gravity = gravity
-        targets = self.c.last_action if echo and self.c.stall.phase == 'retreat' else self.targets
+        targets = self.targets
         status = wire.STATE.pack(b'DQS2', 2, 1 + 2 * enabled, mask,
             self.seq, us, us, self.c.seq, 0, 10000, 500, 0, 0, 0, 0, 0, -16384, 0, 0, 0,
             *self.angles, *([speed] * 15), *targets)
@@ -229,7 +229,7 @@ class RollerStopTest(MotionFeedbackCase):
         self.targets = self.home[:]
         self.frame(())
         with patch.object(self.c, 'step'):
-            for _ in range(32):
+            for _ in range(3002):
                 self.frame((11, 21))
         self.assertTrue(self.c.stall.qualified)
         self.c.set_roller_mode(True)
@@ -238,18 +238,21 @@ class RollerStopTest(MotionFeedbackCase):
         for _ in range(40):
             self.assertEqual(self.frame((11, 21))[0], wire.POLICY)
         self.c.set_roller_mode(False)
-        for _ in range(30):
+        for _ in range(3000):
             self.assertEqual(self.frame((11, 21))[0], wire.POLICY)
-        self.assertEqual(self.frame((11, 21))[0], wire.HOLD)
-        self.assertEqual(self.c.stall.phase, 'retreat')
+        self.assertEqual(self.frame((11, 21))[0], wire.DISARM)
+        self.assertEqual(self.c.mode, 'off')
+        self.assertEqual(self.c.last_error, '')
 
-    def test_roller_stall_with_an_additional_fault_keeps_existing_recovery(self):
+    def test_roller_stall_with_an_additional_fault_unloads_directly(self):
         self.move()
         self.targets = self.home[:]
-        for _ in range(31):
-            mode, _ = self.frame((11, 21), code=wire.PROTECTION_OVERCURRENT | wire.PROTECTION_VOLTAGE)
-        self.assertEqual(self.c.stall.phase, 'retreat')
-        self.assertEqual(mode, wire.HOLD)
+        for _ in range(40):
+            self.assertEqual(self.frame((11, 21), code=wire.PROTECTION_OVERCURRENT | wire.PROTECTION_VOLTAGE)[0], wire.POLICY)
+        mode, _ = self.frame((11, 21), code=wire.PROTECTION_OVERCURRENT | wire.PROTECTION_VOLTAGE)
+        self.assertEqual(mode, wire.DISARM)
+        self.assertEqual(self.c.mode, 'off')
+        self.assertEqual(self.c.last_error, '')
 
     def test_cockpit_normal_release_uses_lease_and_manual_input_or_hard_release_cancels(self):
         access = MotionAccess(self.c, clock=lambda: self.now)
@@ -275,102 +278,58 @@ class RollerStopTest(MotionFeedbackCase):
 
 
 class StallRecoveryTest(MotionFeedbackCase):
-    def retreat(self, alarms=(21,)):
-        for _ in range(31):
-            mode, target = self.frame(alarms)
-        self.assertEqual(self.c.stall.phase, 'retreat')
-        self.assertEqual(mode, wire.HOLD)
-        for a, b in zip(target, self.angles):
-            self.assertAlmostEqual(a, b, places=4)
-
-    def test_full_stance_moves_all_joints_without_a_jump(self):
-        home = self.c.policy.default_deg
-        self.angles = [goal + 42 for goal in home]
-        self.targets = [angle + 60 for angle in self.angles]
-        self.retreat()
-        previous = self.angles[:]
-        for _ in range(50):
-            mode, target = self.frame(())
-            self.assertEqual(mode, wire.HOLD)
-            for old, new, goal in zip(previous, target, home):
-                self.assertLessEqual(abs(new - old), .02 * self.c.stall.PEAK_SPEED_DEG_S + .0001)
-                self.assertLessEqual(goal - .0001, new)
-                self.assertLessEqual(new, old + .0001)
-            previous = target
-        for actual, expected in zip(target, home):
-            self.assertAlmostEqual(actual, expected, places=4)
-        self.assertEqual(self.c.stall.phase, 'retreat')  # Command reached home, encoders have not.
-
-    def test_alarm_on_a_single_other_servo_disarms_and_requires_manual_rearm(self):
-        self.retreat((12, 21))
-        self.assertIn('ignored', self.c.command(twist=[.1, 0, 0]))
-        with self.assertRaises(ValueError):
-            self.c.set_mode('hold')
-        for _ in range(75):  # First alarm through 1.48 s, at 20 ms per frame.
-            self.assertEqual(self.frame((31,))[0], wire.HOLD)
-        self.assertEqual(self.frame((31,))[0], wire.DISARM)
-        event = self.c.servo_feedback_log.record.call_args
-        self.assertEqual(event.kwargs['sustained_alarm_ids'], [31])
-        self.assertEqual(set(event.kwargs['servo_ids']), {12, 21})
+    def test_sustained_overcurrent_unloads_directly_at_one_minute_without_default_pose_retreat(self):
+        # First sample starts candidate tracking; 2999 more 20 ms samples = 59.98 s (stays active in POLICY).
+        for _ in range(3000):
+            mode, _ = self.frame((21,))
+            self.assertEqual(mode, wire.POLICY)
+            self.assertEqual(self.c.mode, 'policy')
+        # At 60.00 s of continuous overcurrent, unloads directly to 'off' without HOLD retreat or error banner.
+        mode, _ = self.frame((21,))
+        self.assertEqual(mode, wire.DISARM)
         self.assertEqual(self.c.mode, 'off')
-        access = MotionAccess(self.c)
-        with self.assertRaises(ValueError):
-            access._begin_action({'kind': 'move', 'remote_controller': 'phone'}, {})
-        for _ in range(8):
-            self.assertEqual(self.frame((), enabled=False)[0], wire.DISARM)
-        self.assertEqual(self.c.stall.phase, 'disarmed')
-        self.c.set_mode('policy')
+        self.assertEqual(self.c.last_error, '')
+        self.assertEqual(self.c.stall.phase, 'idle')
+        self.assertEqual(self.c.status()['stall_recovery'], {'phase': 'idle', 'servo_ids': []})
+        events = [call.args[0] for call in self.c.servo_feedback_log.record.call_args_list]
+        self.assertEqual(events, ['stall_disarmed'])
+        self.assertEqual(self.c.servo_feedback_log.record.call_args.kwargs['servo_ids'], [21])
+
+    def test_after_auto_unload_hold_and_policy_rearm_freely_without_walk_lockout(self):
+        for _ in range(3001):
+            self.frame((12, 21))
+        self.assertEqual(self.c.mode, 'off')
+        self.assertEqual(self.c.last_error, '')
+        self.frame((), enabled=False)
+        # User can freely enter Default pose ('hold') without being forced to click Walk ('policy').
+        self.assertEqual(self.c.set_mode('hold'), {'mode': 'hold'})
+        self.assertEqual(self.frame((), enabled=False)[0], wire.ARM)
+        self.assertEqual(self.frame(())[0], wire.HOLD)
+        # Hold mode also auto-unloads after 60 s of continuous overcurrent, and allows re-entering policy.
+        for _ in range(3000):
+            self.assertEqual(self.frame((21,))[0], wire.HOLD)
+        self.assertEqual(self.frame((21,))[0], wire.DISARM)
+        self.assertEqual(self.c.mode, 'off')
+        self.frame((), enabled=False)
+        self.assertEqual(self.c.set_mode('policy'), {'mode': 'policy'})
         self.assertEqual(self.frame((), enabled=False)[0], wire.ARM)
 
-    def assert_resume(self, gravity, phase, offsets=()):
-        self.retreat()
-        self.assertEqual(self.c.stall.indices, (MOTOR_IDS.index(21),))
-        home = self.c.policy.default_deg
-        self.angles = list(home)
-        for servo_id, offset in offsets:
-            self.angles[MOTOR_IDS.index(servo_id)] += offset
-        for _ in range(130):
-            mode, target = self.frame((), gravity=gravity)
-            self.assertEqual(mode, wire.HOLD)
-            if self.c.stall.phase == 'monitor':
-                break
-        self.assertEqual(self.c.stall.phase, 'monitor')
-        self.assertEqual(self.c.recovery.phase, phase)
-        self.assertEqual(self.frame((), gravity=gravity)[0], wire.POLICY)
+    def test_sit_and_getup_tolerate_sub_minute_overcurrent_and_unload_at_one_minute(self):
+        self.c.sitstand_phase = 'sit'
+        for _ in range(3000):  # Up to 59.98 s while sitting stays in POLICY (no 1.5 s retreat).
+            self.assertEqual(self.frame((13, 23))[0], wire.POLICY)
+        self.assertEqual(self.frame((13, 23))[0], wire.DISARM)
+        self.assertEqual(self.c.mode, 'off')
+        self.assertEqual(self.c.sitstand_phase, 'idle')
 
-    def test_stable_upright_walks_but_second_single_stall_disarms(self):
-        self.assert_resume((0, 0, -1), 'walk')
-        for _ in range(150):
-            self.frame(())
-        for _ in range(32):
-            self.frame((12,))
-        self.assertEqual(self.c.stall.phase, 'disarmed')
-
-    def test_stable_lying_down_selects_getup(self):
-        self.assert_resume((0, 1, 0), 'getup')
-
-    def test_single_joint_at_ten_degrees_can_resume_walking(self):
-        self.assert_resume((0, 0, -1), 'walk', offsets=((34, -10.), (20, 5.), (21, -5.)))
-
-    def test_single_joint_at_7_03_degrees_allows_getup_only_after_alarm_clears(self):
-        self.retreat()
-        gravity = (-.4492, -.8752, .1797)  # Side-lying attitude recorded on .219.
-        self.angles = list(self.c.policy.default_deg)
-        self.angles[MOTOR_IDS.index(20)] += 7.03
-        self.angles[MOTOR_IDS.index(21)] += 3.44
-        while self.now < self.c.stall.started + self.c.stall.duration:
-            self.frame((), gravity=gravity, echo=False)
-        for _ in range(15):
-            self.frame((30,), gravity=gravity)
-        self.assertEqual(self.c.stall.phase, 'retreat')
-        for _ in range(9):
-            self.frame((), gravity=gravity)
-        self.assertEqual(self.c.stall.phase, 'retreat')
-        for _ in range(3):
-            self.frame((), gravity=gravity)
-        self.assertEqual(self.c.stall.phase, 'monitor')
-        self.assertEqual(self.c.recovery.phase, 'getup')
-        self.assertEqual(self.frame((), gravity=gravity)[0], wire.POLICY)
+        self.frame((), enabled=False)
+        self.c.set_mode('policy')
+        self.frame(())
+        self.c.recovery.phase = 'getup'
+        for _ in range(3000):
+            self.assertEqual(self.frame((12,), gravity=(0, 1, 0))[0], wire.POLICY)
+        self.assertEqual(self.frame((12,), gravity=(0, 1, 0))[0], wire.DISARM)
+        self.assertEqual(self.c.mode, 'off')
 
     def test_transient_moving_or_at_target_alarms_allow_ordinary_getup(self):
         for alarms, speed, code, count in [((21,), 0., 8, 10), ((12, 21), 10., 8, 40),
@@ -380,186 +339,38 @@ class StallRecoveryTest(MotionFeedbackCase):
         self.assertEqual(self.c.stall.phase, 'idle')
         self.assertEqual(self.c.recovery.phase, 'getup')
 
-    def test_motor_home_requires_echo_and_stable_orientation(self):
-        self.retreat()
-        self.angles = list(self.c.policy.default_deg)
-        while self.now < self.c.stall.started + self.c.stall.duration:
-            self.frame((), echo=False)
-        for _ in range(12):
-            self.frame((), echo=False)
-        self.assertEqual(self.c.stall.phase, 'retreat')
-        for i in range(12):
-            self.frame((), gravity=(0, 1, 0) if i % 2 else (0, 0, -1))
-        self.assertEqual(self.c.stall.phase, 'retreat')
-        self.gyro = (1., 0., 0.)
-        for _ in range(12):
-            self.frame(())
-        self.assertEqual(self.c.stall.phase, 'retreat')
-        self.gyro = (0., 0., 0.)
-        for _ in range(12):
-            self.frame(())
-        self.assertEqual(self.c.stall.phase, 'monitor')
-
-    def test_feedback_loss_manual_stop_and_missing_positions(self):
-        self.retreat()
-        # A single transient dropped servo reply during retreat does not immediately drop torque.
-        self.assertEqual(self.frame((), mask=wire.ALL_MASK ^ 1)[0], wire.HOLD)
-        self.assertEqual(self.c.stall.phase, 'retreat')
-        self.assertEqual(self.frame(())[0], wire.HOLD)
-        # Sustained missing feedback (> 30 ms) disarms promptly.
-        for _ in range(3):
-            mode, _ = self.frame((), mask=wire.ALL_MASK ^ 1)
+    def test_single_stall_with_missing_other_servo_still_unloads_at_one_minute(self):
+        mask = wire.ALL_MASK ^ (1 << MOTOR_IDS.index(22))
+        for _ in range(3000):
+            self.assertEqual(self.frame((21,), mask=mask)[0], wire.POLICY)
+        mode, _ = self.frame((21,), mask=mask)
         self.assertEqual(mode, wire.DISARM)
         self.assertEqual(self.c.mode, 'off')
-        self.frame((), enabled=False)
-        self.c.set_mode('policy')
-        self.frame((), enabled=False)
-        self.retreat()
-        self.c.set_mode('off')
-        self.assertEqual(self.frame((), enabled=False)[0], wire.DISARM)
-        self.assertEqual(self.c.stall.phase, 'disarmed')
-
-    def test_uninvolved_joint_outside_default_disarms_after_deadline(self):
-        self.retreat()
-        self.angles = list(self.c.policy.default_deg)
-        self.angles[MOTOR_IDS.index(34)] += 10.01
-        while self.now < self.c.stall.deadline:
-            mode, _ = self.frame(())
-        self.assertEqual(mode, wire.DISARM)
-        calls = self.c.servo_feedback_log.record.call_args_list
-        self.assertEqual([c.args[0] for c in calls], ['stall_retreat', 'stall_disarmed'])
-        self.assertEqual(calls[-1].kwargs['outside_default_ids'], [34])
-
-    def test_two_joints_just_over_five_degrees_disarm_at_four_seconds(self):
-        self.retreat()
-        self.angles = list(self.c.policy.default_deg)
-        self.angles[MOTOR_IDS.index(12)] += 5.01
-        self.angles[MOTOR_IDS.index(20)] -= 5.01
-        while self.now < self.c.stall.started + 4.:
-            mode, _ = self.frame(())
-        self.assertEqual(mode, wire.DISARM)
-        event = self.c.servo_feedback_log.record.call_args.kwargs
-        self.assertEqual(event['outside_default_ids'], [12, 20])
-        self.assertLessEqual(abs(event['elapsed_ms'] - 4000), 20)
-
-    def test_overcurrent_can_continue_until_joint_arrives_and_alarm_clears(self):
-        self.retreat()
-        i = MOTOR_IDS.index(21)
-        home = self.c.policy.default_deg
-        self.angles = list(home)
-        self.angles[i] += 16.
-        for _ in range(80):
-            self.angles[i] -= .2
-            mode, _ = self.frame((21,))
-            self.assertEqual(mode, wire.HOLD)
-        self.assertEqual(self.c.stall.phase, 'retreat')  # Still alarming at home.
-        for _ in range(12):
-            self.frame(())
-        self.assertEqual(self.c.stall.phase, 'monitor')
-        self.assertEqual(self.c.recovery.phase, 'walk')
-
-    def test_overcurrent_uses_each_joints_own_net_progress(self):
-        self.retreat()
-        i = MOTOR_IDS.index(21)
-        for _ in range(30):
-            self.angles[i] -= .1  # Leave room for a 3 s stall before the 4 s deadline.
-            self.assertEqual(self.frame((21,))[0], wire.HOLD)
-        stopped_at = self.now
-        last_angle = self.angles[i]
-        for tick in range(80):
-            self.angles[i] = last_angle + (2. if tick % 2 else 0.)
-            self.angles[MOTOR_IDS.index(12)] += .2  # A different servo advances.
-            mode, _ = self.frame((21,))
-            if mode == wire.DISARM:
-                break
-        self.assertEqual(mode, wire.DISARM)
-        self.assertGreater(self.now - stopped_at, 0.9)
-        self.assertLessEqual(self.now - stopped_at, 1.52)
-        event = self.c.servo_feedback_log.record.call_args.kwargs
-        self.assertEqual(event['sustained_alarm_ids'], [21])
-        self.assertIn('without measured progress', event['reason'])
-        self.assertAlmostEqual(event['default_error_deg'][21], abs(self.angles[i] - self.c.policy.default_deg[i]), places=2)
-
-    def test_last_servo_can_finish_after_previous_settle_timeout(self):
-        self.retreat()
-        home = self.c.policy.default_deg
-        i = MOTOR_IDS.index(20)
-        self.angles = list(home)
-        self.angles[i] += 21.
-        for _ in range(100):
-            self.angles[i] -= .1
-            self.assertEqual(self.frame(())[0], wire.HOLD)
-        self.assertAlmostEqual(self.angles[i] - home[i], 11.)
-        self.assertGreater(self.now - self.c.stall.started, self.c.stall.duration + 1.)
-        for _ in range(50):
-            self.angles[i] -= .1
-            self.frame((), gravity=(0, 1, 0))
-        self.assertEqual(self.c.stall.phase, 'monitor')
-        self.assertEqual(self.c.recovery.phase, 'getup')
-
-    def test_progress_never_extends_past_four_seconds(self):
-        self.retreat()
-        i = MOTOR_IDS.index(21)
-        self.angles[i] += 30.
-        while self.now + .021 < self.c.stall.started + 4.:
-            self.angles[i] -= .1
-            self.assertEqual(self.frame((21,))[0], wire.HOLD)
-        for _ in range(2):
-            self.angles[i] -= .1
-            self.frame((21,))
-        self.assertEqual(self.c.mode, 'off')
-        event = self.c.servo_feedback_log.record.call_args.kwargs
-        self.assertIn('deadline', event['reason'])
-        self.assertLessEqual(abs(event['elapsed_ms'] - 4000), 20)
-
-    def test_motion_cannot_extend_another_fault_bit(self):
-        self.retreat()
-        i = MOTOR_IDS.index(21)
-        for _ in range(45):
-            self.angles[i] -= .1
-            self.assertEqual(self.frame((21,))[0], wire.HOLD)
-        for _ in range(40):
-            self.angles[i] -= .1
-            self.assertEqual(self.frame((21,), code=0x09)[0], wire.HOLD)
-        self.angles[i] -= .1
-        self.assertEqual(self.frame((21,), code=0x09)[0], wire.DISARM)
-        self.assertIn('persistent servo fault', self.c.servo_feedback_log.record.call_args.kwargs['reason'])
-
-    def test_timeout_without_more_samples_disarms_immediately(self):
-        self.retreat()
-        self.now += .2
-        self.c.step()
-        packet = self.c.bridge.notify.call_args.args[1]
-        self.assertEqual(wire.COMMAND.unpack(packet)[4], wire.DISARM)
-
-    def test_single_stall_with_invalid_id22_goes_directly_off(self):
-        for _ in range(31):
-            mode, _ = self.frame((21,), mask=wire.ALL_MASK ^ (1 << MOTOR_IDS.index(22)))
-        self.assertEqual(mode, wire.DISARM)
-        self.assertEqual(self.c.stall.phase, 'disarmed')
         events = [call.args[0] for call in self.c.servo_feedback_log.record.call_args_list]
         self.assertEqual(events, ['stall_disarmed'])
 
-    def test_gaps_and_moving_encoders_restart_stall_confirmation(self):
-        for _ in range(29):
+    def test_gaps_and_moving_encoders_keep_policy_running(self):
+        for _ in range(2000):
             self.frame((12,))
         self.seq += 10
         self.now += .2
-        for _ in range(29):
+        self.c.stall.thermal_heat.clear()
+        for _ in range(2000):
             self.frame((12,))
-        self.assertEqual(self.c.stall.phase, 'idle')
-        for _ in range(10):
+        self.assertEqual(self.c.mode, 'policy')
+        self.c.stall.thermal_heat.clear()
+        for _ in range(50):
             self.angles[self.joints[0]] += 2.
-            self.frame((12,))  # A stale zero-speed field alone cannot claim a stall.
-        self.assertEqual(self.c.stall.phase, 'idle')
+            self.frame((12,))
+        self.assertLessEqual(self.c.stall.stall_heat.get(self.joints[0], 0), 20_000)
+        self.assertEqual(self.c.mode, 'policy')
 
     def test_dynamic_high_difficulty_actions_do_not_trip_on_overcurrent(self):
-        # Kick (0.4s), stand (1.2s), and roulade (1.7s) must not disarm on pure overcurrent.
         self.c.kick_side = 'left'
         self.c.kick_until = self.now + 0.4
         for _ in range(20):
             self.assertEqual(self.frame((12, 21))[0], wire.POLICY)
-        self.assertEqual(self.c.stall.phase, 'idle')
+        self.assertEqual(self.c.mode, 'policy')
         for _ in range(40):
             self.frame(())
 
@@ -567,7 +378,7 @@ class StallRecoveryTest(MotionFeedbackCase):
         self.c.sitstand_until = self.now + 1.2
         for _ in range(60):
             self.assertEqual(self.frame((12, 21))[0], wire.POLICY)
-        self.assertEqual(self.c.stall.phase, 'idle')
+        self.assertEqual(self.c.mode, 'policy')
         for _ in range(80):
             self.frame(())
 
@@ -575,84 +386,54 @@ class StallRecoveryTest(MotionFeedbackCase):
         self.c.roulade_until = self.now + 1.7
         for _ in range(85):
             self.assertEqual(self.frame((12, 21))[0], wire.POLICY)
-        self.assertEqual(self.c.stall.phase, 'idle')
+        self.assertEqual(self.c.mode, 'policy')
 
-    def test_getup_tolerates_longer_push_and_protects_roller_falls(self):
-        # Even when roller_mode is enabled, falling enters getup protection (not roller warning-only).
-        self.c.set_roller_mode(True)
-        self.c.recovery.phase = 'getup'
-        # 1.5 s of overcurrent during getup push-off does not interrupt getup.
-        for _ in range(75):
-            self.assertEqual(self.frame((12,), gravity=(0, 1, 0))[0], wire.POLICY)
-        self.assertEqual(self.c.stall.phase, 'idle')
-        # Active torso rotation slows stall accumulation so vigorous getup keeps trying.
-        self.c.stall.clear_candidates()
-        self.gyro = (0.8, 0., 0.)
-        for _ in range(110):  # 2.2 s while torso is actively rotating upright.
-            self.assertEqual(self.frame((12,), gravity=(0, 1, 0))[0], wire.POLICY)
-        self.assertEqual(self.c.stall.phase, 'idle')
-        # Genuine static jam during getup (gyro=0) for 2.0 s triggers retreat.
-        self.gyro = (0., 0., 0.)
-        self.c.stall.clear_candidates()
-        for _ in range(100):
-            self.assertEqual(self.frame((12,), gravity=(0, 1, 0))[0], wire.POLICY)
-        self.assertEqual(self.frame((12,), gravity=(0, 1, 0))[0], wire.HOLD)
-        self.assertEqual(self.c.stall.phase, 'retreat')
-
-    def test_speed_quantization_jitter_and_overcurrent_flicker_do_not_defeat_detection(self):
-        # Periodic 2-LSB speed jitter (8.79 deg/s) and 1-frame overcurrent drops still confirm stall.
-        for tick in range(45):
+    def test_speed_quantization_jitter_and_overcurrent_flicker_do_not_defeat_one_minute_unload(self):
+        unloaded = False
+        for tick in range(4200):
             alarms = () if tick % 10 == 5 else (12,)
             speed = 8.79 if tick % 7 == 3 else 0.
             mode, _ = self.frame(alarms, speed=speed)
-            if self.c.stall.phase == 'retreat':
-                break
-        self.assertEqual(self.c.stall.phase, 'retreat')
-        self.assertEqual(mode, wire.HOLD)
-        # During retreat, periodic 1-frame overcurrent drops still disarm on no progress.
-        for tick in range(100):
-            alarms = () if tick % 8 == 4 else (12,)
-            mode, _ = self.frame(alarms)
             if mode == wire.DISARM:
+                unloaded = True
                 break
-        self.assertEqual(mode, wire.DISARM)
-        self.assertIn('without measured progress', self.c.servo_feedback_log.record.call_args.kwargs['reason'])
+        self.assertTrue(unloaded)
+        self.assertEqual(self.c.mode, 'off')
+        self.assertEqual(self.c.last_error, '')
 
-    def test_small_error_static_overcurrent_and_long_roller_overcurrent_trigger_thermal_retreat(self):
-        # < 12 deg error (static heavy load) still triggers thermal retreat at 5.0 s in walk/sit.
+    def test_small_error_static_overcurrent_and_roller_overcurrent_unload_at_one_minute(self):
+        # < 12 deg error (static heavy load) unloads via thermal bucket at 60.0 s.
         i = MOTOR_IDS.index(21)
         self.angles = list(self.c.policy.default_deg)
         self.targets = list(self.angles)
         self.targets[i] += 8.  # Below MIN_ERROR_DEG (12 deg).
-        for _ in range(250):
+        for _ in range(3000):
             self.assertEqual(self.frame((21,))[0], wire.POLICY)
-        self.assertEqual(self.frame((21,))[0], wire.HOLD)
-        self.assertEqual(self.c.stall.phase, 'retreat')
+        self.assertEqual(self.frame((21,))[0], wire.DISARM)
+        self.assertEqual(self.c.mode, 'off')
         self.assertIn('thermal', self.c.servo_feedback_log.record.call_args.kwargs['reason'])
 
-        # In roller mode, 8.0 s of continuous non-stop overcurrent triggers thermal retreat.
-        self.c.set_mode('off')
+        # In roller mode, 60.0 s of continuous non-stop overcurrent unloads directly.
         self.frame((), enabled=False)
         self.c.set_mode('policy')
         self.c.set_roller_mode(True)
         self.frame(())
-        for _ in range(400):
+        for _ in range(3000):
             self.assertEqual(self.frame((21,))[0], wire.POLICY)
-        self.assertEqual(self.frame((21,))[0], wire.HOLD)
-        self.assertEqual(self.c.stall.phase, 'retreat')
+        self.assertEqual(self.frame((21,))[0], wire.DISARM)
+        self.assertEqual(self.c.mode, 'off')
 
-    def test_pure_overheat_triggers_recovery_even_in_roller_or_dynamic_and_short_error_packet(self):
+    def test_pure_overheat_unloads_promptly_even_in_roller_or_dynamic_and_short_error_packet(self):
         self.c.set_roller_mode(True)
         self.c._roulade_started_at = self.now
         self.c.roulade_until = self.now + 1.7
         for _ in range(40):
             self.assertEqual(self.frame((11,), code=wire.PROTECTION_OVERHEAT)[0], wire.POLICY)
-        self.assertEqual(self.frame((11,), code=wire.PROTECTION_OVERHEAT)[0], wire.HOLD)
-        self.assertEqual(self.c.stall.phase, 'retreat')
+        self.assertEqual(self.frame((11,), code=wire.PROTECTION_OVERHEAT)[0], wire.DISARM)
+        self.assertEqual(self.c.mode, 'off')
         self.assertIn('hardware servo fault', self.c.servo_feedback_log.record.call_args.kwargs['reason'])
 
-        # Error-only short packet (missing from fb.mask) with overheat disarms directly at 0.8 s.
-        self.c.set_mode('off')
+        # Error-only short packet (missing from fb.mask) with overheat also unloads directly at 0.8 s.
         self.frame((), enabled=False)
         self.c.set_mode('policy')
         self.c.set_roller_mode(False)
@@ -661,7 +442,7 @@ class StallRecoveryTest(MotionFeedbackCase):
         for _ in range(40):
             self.assertEqual(self.frame((11,), mask=mask_no_11, code=wire.PROTECTION_OVERHEAT)[0], wire.POLICY)
         self.assertEqual(self.frame((11,), mask=mask_no_11, code=wire.PROTECTION_OVERHEAT)[0], wire.DISARM)
-        self.assertEqual(self.c.stall.phase, 'disarmed')
+        self.assertEqual(self.c.mode, 'off')
 
     def test_mouth_grip_overcurrent_during_pick_never_unloads_legs(self):
         self.c.pick_active = True
@@ -670,27 +451,126 @@ class StallRecoveryTest(MotionFeedbackCase):
         self.targets = list(self.angles)
         self.angles[mouth] = 20.
         self.targets[mouth] = 0.
-        for _ in range(300):  # 6.0 s of mouth gripping an object under overcurrent.
+        for _ in range(3200):  # > 60 s of mouth gripping an object under overcurrent.
             self.assertEqual(self.frame((34,))[0], wire.POLICY)
+        self.assertEqual(self.c.mode, 'policy')
         self.assertEqual(self.c.stall.phase, 'idle')
 
-    def test_monitor_resets_to_idle_after_clean_operation_and_logs_fresh_elapsed_on_restall(self):
-        self.assert_resume((0, 0, -1), 'walk')
-        for _ in range(50):  # 1.0 s later, still in monitor -> second stall disarms immediately.
-            self.frame(())
-        for _ in range(32):
-            self.frame((12,))
-        self.assertEqual(self.c.stall.phase, 'disarmed')
-        self.assertEqual(self.c.servo_feedback_log.record.call_args.kwargs['elapsed_ms'], 0)
-
-        # After 45 s of clean operation in monitor, phase resets to idle and allows a new retreat.
-        self.c.set_mode('off')
-        self.frame((), enabled=False)
-        self.c.set_mode('policy')
+    def test_stand_staged_smoothing_and_bumpless_walk_handoff(self):
+        import math
+        import numpy as np
+        from controller import (
+            POLICY_INDEX,
+            SITSTAND_SIT_ALPHAS,
+            SITSTAND_SIT_SETTLE_ALPHAS,
+            SITSTAND_STAND_ACTION_SCALE,
+            SITSTAND_STAND_ALPHAS,
+            SITSTAND_STAND_SETTLE_ALPHAS,
+        )
+        self.angles = list(self.c.policy.default_deg)
+        self.angles[3] = 28.0  # Left knee away from home (-2 deg) before sit starts.
+        self.targets = list(self.angles)
         self.frame(())
-        self.assert_resume((0, 0, -1), 'walk')
-        for _ in range(2260):  # > 45 s clean operation at 20 ms/frame.
+        self.c.last_action = list(self.angles)
+        # Start sit phase with policy_needs_reset=True: verify bumpless _act_filt seed + SITSTAND_SIT_ALPHAS.
+        self.c.sitstand_phase = 'sit'
+        self.c._action_first_target = 'sit'
+        self.c.policy_needs_reset = True
+        seen_calls = []
+        orig_infer = self.c.sitstand_policy.infer
+        orig_to_deg = self.c.sitstand_policy.action_to_deg
+
+        def spy_infer(*args, **kwargs):
+            seen_calls.append(('infer', kwargs.get('action_alphas')))
+            return orig_infer(*args, **kwargs)
+
+        def spy_to_deg(action, *, action_scale=None):
+            seen_calls.append(('deg', action_scale))
+            return orig_to_deg(action, action_scale=action_scale)
+
+        with patch.object(self.c.sitstand_policy, 'infer', side_effect=spy_infer), \
+             patch.object(self.c.sitstand_policy, 'action_to_deg', side_effect=spy_to_deg):
+            with patch.object(self.c.sitstand_policy.session, 'run',
+                              return_value=[np.zeros((1, 14), dtype=np.float32)]):
+                self.frame(())
+            self.assertEqual(seen_calls[0], ('infer', SITSTAND_SIT_ALPHAS))
+            self.assertEqual(seen_calls[1], ('deg', None))
+            # Left knee is policy index 3 (motor ID 13 at index 3): seeded to radians(28 - (-2)) * sit_alpha!
+            expected_sit_lkn = math.radians(28.0 - (-2.0)) * SITSTAND_SIT_ALPHAS[0]
+            self.assertAlmostEqual(float(self.c.sitstand_policy._act_filt[3]), expected_sit_lkn, places=5)
+
+            # Once knees fold (>52 deg) and body stays calm past 0.75 + 0.40 = 1.15 s, sit settles to (0.72, 0.78).
+            self.angles[3] = 75.0
+            self.angles[8] = -75.0
+            for _ in range(60):
+                self.frame(())
+            self.assertAlmostEqual(seen_calls[-2][1][0], SITSTAND_SIT_SETTLE_ALPHAS[0], places=6)
+            self.assertAlmostEqual(seen_calls[-2][1][1], SITSTAND_SIT_SETTLE_ALPHAS[1], places=6)
+            # External gyro disturbance immediately restores responsive SITSTAND_SIT_ALPHAS.
+            self.gyro = (0.0, math.radians(30.0), 0.0)
             self.frame(())
-        self.assertEqual(self.c.stall.phase, 'idle')
-        self.retreat((12,))
-        self.assertEqual(self.c.stall.phase, 'retreat')
+            self.assertEqual(seen_calls[-2], ('infer', SITSTAND_SIT_ALPHAS))
+            self.gyro = (0.0, 0.0, 0.0)
+            self.angles = list(self.c.policy.default_deg)
+            self.angles[3] = 28.0
+            seen_calls.clear()
+
+            # Start stand phase on first frame (burst smoothing up to 0.48 s when knees never flexed >30 deg).
+            self.c.sitstand_phase = 'stand'
+            self.c._action_first_target = 'stand'
+            self.c.sitstand_until = self.now + 1.2
+            for _ in range(25):  # Frame 0 + 0.48 s <= 0.48 s burst window.
+                self.frame(())
+            self.assertEqual(seen_calls[0], ('infer', SITSTAND_STAND_ALPHAS))
+            self.assertEqual(seen_calls[1], ('deg', SITSTAND_STAND_ACTION_SCALE))
+            self.assertEqual(seen_calls[-2], ('infer', SITSTAND_STAND_ALPHAS))
+            self.assertAlmostEqual(seen_calls[-1][1], SITSTAND_STAND_ACTION_SCALE, places=6)
+            # Advance past 0.78 s -> settled stand alphas (0.35, 0.45) matching walk_policy and scale 1.0.
+            for _ in range(16):
+                self.frame(())
+            self.assertAlmostEqual(seen_calls[-2][1][0], SITSTAND_STAND_SETTLE_ALPHAS[0], places=6)
+            self.assertAlmostEqual(seen_calls[-2][1][1], SITSTAND_STAND_SETTLE_ALPHAS[1], places=6)
+            self.assertAlmostEqual(seen_calls[-1][1], 1.0, places=6)
+            # Finish remaining stand frames up to 1.20 s, then verify bumpless _act_filt seed on walk handoff.
+            while self.c.sitstand_phase == 'stand':
+                last_ss_filt = self.c.sitstand_policy._act_filt.copy()
+                with patch.object(self.c.walk_policy.session, 'run',
+                                  return_value=[np.zeros((1, 14), dtype=np.float32)]):
+                    self.frame(())
+            # On the handoff step, walk_policy.prev_action was zeroed before run -> 0,
+            # while _act_filt started from last_ss_filt and decayed by walk alphas (0.35 / 0.45) instead of snapping to 0!
+            expected_leg = last_ss_filt[:5] * self.c.walk_policy.action_alpha
+            expected_head = last_ss_filt[5:9] * self.c.walk_policy.action_alpha_head
+            np.testing.assert_allclose(self.c.walk_policy._act_filt[:5], expected_leg, atol=1e-6)
+            np.testing.assert_allclose(self.c.walk_policy._act_filt[5:9], expected_head, atol=1e-6)
+
+            # Verify physical 8-frame upright-calm handoff & Crash [24] ankle/pitch guard:
+            # crouched knees (45 deg) OR flexed ankles (+39/-49 deg) hold stand past 1.20 s (up to 2.20 s)!
+            seen_calls.clear()
+            self.c.sitstand_phase = 'stand'
+            self.c._action_first_target = 'stand'
+            self.c.sitstand_until = self.now + 1.2
+            self.angles = list(self.c.policy.default_deg)
+            self.angles[3] = 45.0
+            self.angles[8] = -45.0
+            for _ in range(62):  # Reaches 1.24 s (> 1.20 s) while knees are 45 deg
+                self.frame(())
+            self.assertEqual(self.c.sitstand_phase, 'stand')
+            # Knees straighten to +8/-7 (<32 deg) BUT ankles still flexed (+39/-49) -> MUST stay in 'stand'!
+            self.angles = list(self.c.policy.default_deg)
+            self.angles[3] = 8.0
+            self.angles[8] = -7.0
+            self.angles[4] = 39.0
+            self.angles[9] = -49.0
+            for _ in range(12):
+                self.frame(())
+            self.assertEqual(self.c.sitstand_phase, 'stand')
+            # Once upright & calm at HOME for 8 consecutive frames, hand off cleanly to walk!
+            self.angles = list(self.c.policy.default_deg)
+            with patch.object(self.c.walk_policy.session, 'run',
+                              return_value=[np.zeros((1, 14), dtype=np.float32)]):
+                for idx in range(8):
+                    self.frame(())
+                    if idx < 7:
+                        self.assertEqual(self.c.sitstand_phase, 'stand')
+            self.assertEqual(self.c.sitstand_phase, 'idle')

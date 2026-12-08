@@ -15,6 +15,14 @@ static void beginStateRead() {
   abnormalStateReply = false;
   collectingStateReplies = true;
 }
+
+// In calibration mode, a servo that replied with a valid frame whose raw
+// encoder reading is outside 0..POS_MAX (e.g. sign-magnitude negative or
+// wrapped before centering) is still present on the bus and must stay
+// calibratable so 0x0B can reset its offset.
+static uint16_t servoCalibrationMask() {
+  return (uint16_t)(servoRxMask | servoReplyDetail.invalidPositionMask);
+}
 static uint8_t servoVoltage[NUM_MOTORS] = {};
 static uint16_t servoPdMask = 0;
 static uint8_t servoBootP[NUM_MOTORS] = {}, servoBootD[NUM_MOTORS] = {};
@@ -27,7 +35,7 @@ static uint8_t servoRxDataLen = 0;
 static uint8_t servoCalAckId = 0xFF;
 static bool servoCalAckSeen = false, servoCalAckOk = false;
 static uint8_t servoReadId = 0xFF;
-static bool servoReadSeen = false;
+static bool servoReadSeen = false, servoReadAllowRaw = false;
 static uint16_t servoReadPos = 0;
 static uint8_t servoReadAlarm = 0;
 static uint8_t servoByteReadId = 0xFF, servoByteValue = 0;
@@ -379,17 +387,17 @@ static void parseServoRx() {
           if (dataLen == 9 && idx >= 0)
             servoVoltage[idx] = servoRxBuffer[5 + ADDR_VOLTAGE - ADDR_PRESENT];
           const uint16_t pos = (uint16_t)hostWord(servoRxBuffer[5], servoRxBuffer[6]);
+          if (servoReadId <= 253 && sid == servoReadId && (servoReadAllowRaw || pos <= POS_MAX)) {
+            servoReadSeen = true;
+            servoReadPos = pos;
+            servoReadAlarm = servoRxBuffer[4];
+          }
           if (pos > POS_MAX) {
             if (stateReply) {
               servoReplyDetail.invalidPositionMask |= 1u << idx;
               abnormalStateReply = true;
             }
             break;
-          }
-          if (servoReadId <= 253 && sid == servoReadId) {
-            servoReadSeen = true;
-            servoReadPos = pos;
-            servoReadAlarm = servoRxBuffer[4];
           }
           applyMotorFb(sid, pos,
                        hostVelSignMag(servoRxBuffer[7], servoRxBuffer[8]),
@@ -467,12 +475,25 @@ static void readRegister(uint8_t id, uint8_t address, uint8_t length,
 static bool readServoPresent(uint8_t id, uint16_t &pos, bool requireNoAlarm = false,
                              unsigned attempts = 1) {
   servoReadId = id;
+  servoReadAllowRaw = false;
   servoReadPos = 0;
   servoReadAlarm = 0;
   readRegister(id, ADDR_PRESENT, PRESENT_LEN, servoReadSeen, attempts);
   pos = servoReadPos;
   servoReadId = 0xFF;
   return servoReadSeen && (!requireNoAlarm || servoReadAlarm == 0);
+}
+
+static bool readServoPresentRaw(uint8_t id, uint16_t &pos, unsigned attempts = 1) {
+  servoReadId = id;
+  servoReadAllowRaw = true;
+  servoReadPos = 0;
+  servoReadAlarm = 0;
+  readRegister(id, ADDR_PRESENT, PRESENT_LEN, servoReadSeen, attempts);
+  pos = servoReadPos;
+  servoReadAllowRaw = false;
+  servoReadId = 0xFF;
+  return servoReadSeen;
 }
 
 static bool readServoByte(uint8_t id, uint8_t address, uint8_t &value, unsigned attempts = 1) {

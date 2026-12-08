@@ -1,5 +1,40 @@
 # XGO Duck AI 更新记录 / Changelog
 
+## 0.3.10 · 2026-12-08
+
+### 中文
+
+- 更新起身、前滚翻和坐下起立模型。前滚翻和起立会结合姿态与关节反馈判断动作是否完成。
+- 调整 IMU 初始化和采样，启用同步采样及约 24 Hz 低通滤波，加速度量程扩展到 ±8 g。保留对旧版 ±2 g 数据的兼容。
+- 开机后按正常顺序滚动显示 IP 地址一分钟，随后以低亮度常显横向电池图标。电压连续 10 秒不高于 6.9 V 时提醒充电，连续 5 秒不高于 6.6 V 时触发低压保护。
+- 短时电流偏高和偶发编码器异常可在「在线舵机」旁展开查看 ID。持续或反复出现的编码器异常会在顶部提示。舵机改号时自动记录中位，也可单独设置中位。
+- 优化「小鸭小鸭」和「Hey Ducky」唤醒、本地回声消除和语音打断，缩短对话播放前的缓冲时间。更新蓝牙手柄适配和手机驾驶舱的手柄入口。
+
+### English
+
+- Updated the get-up, forward roll and sit-to-stand models. Roll and standing transitions now use posture and joint feedback to determine when the motion is complete.
+- Updated IMU startup and synchronized sampling, with a roughly 24 Hz low-pass filter and an accelerometer range of ±8 g. Older ±2 g reports remain supported.
+- The display scrolls the IP address in reading order for one minute, then shows a dim horizontal battery icon. Duck reminds you to charge after 10 seconds at or below 6.9 V. Low-voltage protection activates after 5 seconds at or below 6.6 V.
+- Expand the notice beside Servos online to see IDs for brief high-current or encoder events. Persistent or recurring encoder faults appear at the top. Changing an ID also saves the current position as the midpoint, which can still be set separately.
+- Improved wake-word detection, local echo cancellation and voice interruption. Reduced audio buffering before replies, updated Bluetooth gamepad support and added gamepad controls in the mobile cockpit.
+
+<details>
+<summary>语音和电量显示细节 / Voice and battery display details</summary>
+
+- 唤醒词推理引擎（`小鸭小鸭` / `Hey Ducky`）切换为零依赖纯 C ARMv8 NEON + INT8 `W8A8` 实现，配合 80 ms 增量 FFT 梅尔频谱（保留 15/16 滑动 embedding 复用与渐进式预热），单窗推理耗时由约 57 ms（71.6% 单核）降至约 20 ms（24.5% 单核），语音主进程运行期完全脱离 `onnxruntime`；其他旧 `.onnx` 模型保留自动回退兼容。播报期唤醒流始终使用未经过 AEC 的原始麦克风音频（避免连续播歌/双讲时神经回声重合成抹掉唤醒词特征），`xiaoya` 播报期与待机阈值统一为 `0.50`。
+- 端侧回声消除切换为零依赖纯 C ARMv8 NEON DTLN-AEC 128（`W8A8` 量化权重 + 4 kHz GCC-PHAT 延迟自动锁定、40 ms 因果超前对齐、20 ms 子块能量保护与静音拖尾旁路），本地自动打断（`enable_aec`）改为默认开启，打断模式下默认启用播报 AEC 余量 `aec_output_headroom_db = 12 dB`（按音量渐进保护：`volume ≤ 30` 保持 `0 dB` 不衰减，`30 → 100` 线性渐进至 `12 dB` 防止高音量削波）；初始参考延迟设为 600 ms，参考读游标严格按 1:1 步进并以残差误差做 GCC-PHAT 追踪（打断 `abort/start` 后暂停静音期 GCC-PHAT 更新并采用滚动中位数平滑重锚，提高首次锁定门限至 `PSR ≥ 13` 拦截弱伪峰，仅对非因果 `+60 ms` 或超大幅 `-160 ms` 失配重置 LSTM 以保护双讲首字清晰度，延迟搜索限制在 456–1000 ms 且要求对齐参考段有真实能量），彻底消除 USB/PortAudio 180–350 ms 回调突发引起的 ±60 ms 延迟横跳与参考流撕裂，同时消除打断清空期间的幽灵 PLC 填充。非打断模式（`enable_aec = false`）全程跳过 DTLN-AEC 并保留满音量播报（无 `-12 dB` 余量衰减），仅由本地唤醒词打断播放。
+- 聊天网络预缓冲从 1000 ms（17 帧）下调至 360 ms（6 帧），明显加快首字出声（保留 500 ms 声卡输出缓冲防欠载）；打断停播增加 30 ms USB 回收间隙，并新增 2.5 s 声卡输出流卡死看门狗，遇到 ALSA `hw_ptr` 停滞时自动触发内核释放并由守护进程拉起语音子进程自愈（不影响 50 Hz 运控）。
+- 加固 AI 语音交互状态机与端侧音视频并发稳定性：新增 `SPEAKING` 15 秒无音频看门狗（规避云端 TTS 异常未发 `tts:stop` 时假死 60 秒，且兼容播放中与 MCP 慢工具调用）；UDP 通道 60 秒空闲失效时主动关闭并回调恢复待机；`enable_aec` 开关改为在线热生效不再重建聊天会话与重连 MQTT；DTLN-AEC GCC-PHAT 延迟估计增加代际锁防止打断清空时旧延迟回写；全双工语音打断保留 DTLN-AEC 尾部参考历史防止 360–560 ms 残余回声漏传 ASR；输出流 `abort/start` 增加异常保护；共享麦克风播放本地鸭叫时仅暂停喂流不再重启唤醒线程（消除 2 秒唤醒盲区），并补全纯播歌/状态切换时的 `/api/voice/status` 同步与并发 `start_chat` 唤醒防误恢复。
+- Switched `xiaoya` and `hey_ducky` wake-word inference to a zero-dependency pure-C ARMv8 NEON INT8 (`W8A8`) engine with 80 ms incremental FFT mel spectrograms and progressive embedding cache warmup, cutting steady-state inference from ~57 ms (71.6% single core) to ~20 ms (24.5% single core) and eliminating `onnxruntime` imports in the voice process while retaining automatic ONNX fallback for legacy models. Playback wake detection always taps raw pre-AEC microphone audio so neural double-talk resynthesis cannot suppress the wake word during continuous music/TTS, with `xiaoya` playback and idle thresholds aligned at `0.50`.
+- Switched local AEC to a zero-dependency pure-C ARMv8 NEON DTLN-AEC 128 engine (`W8A8` weights, 4 kHz GCC-PHAT burst-invariant residual delay tracking over a steady 1:1 reference cursor with 40 ms causal lead, 20 ms sub-block anti-blowup guard, ghost-PLC abort suppression, and silence-hangover bypass), enabled local barge-in (`enable_aec`) by default, raised default `aec_output_headroom_db` to `12 dB` (`knee_volume = 30`, active in barge-in mode only), and tuned the initial reference delay prior to 600 ms with burst-smoothed post-interrupt re-anchoring, post-abort GCC-PHAT holdoff, weak-PSR (`< 13.0`) lock rejection, causal-slide LSTM preservation (avoiding double-talk speech dips on normal negative corrections), and 456–1000 ms active-reference-segment gating. Non-barge-in mode (`enable_aec = false`) bypasses DTLN-AEC end-to-end and keeps full playback volume without headroom attenuation while retaining local wake-word interruption.
+- Reduced chat network prebuffering from 1000 ms (17 frames) to 360 ms (6 frames) for faster first-word playback while keeping 500 ms hardware output latency; added a 30 ms USB settle delay on interruption aborts and a 2.5 s output-stream stall watchdog that cleanly releases a wedged ALSA device via supervised voice restart without interrupting 50 Hz motion control.
+- Hardened the AI voice interaction state machine and audio concurrency: added a 15 s silent-`SPEAKING` watchdog (auto-recovering when cloud TTS drops without `tts:stop`, while waiting for active audio and in-flight MCP tools); actively close idle-expired UDP audio channels so the app returns to `IDLE`; hot-apply `enable_aec` toggles without restarting the chat session; added generation-guarded locking between `LocalAEC.clear()` and GCC-PHAT delay checks; preserved DTLN-AEC echo tail references across full-duplex server barge-ins; wrapped `output_stream.abort()/start()` in exception guards; paused shared-capture wake feeding during local duck calls instead of restarting the wake thread; and synced `/api/voice/status` on state transitions while preventing concurrent `start_chat()` from re-attaching idle wake audio.
+
+- 开机点阵从 IP 地址的第一段开始显示，数字和分隔点每 150 毫秒向左移动一列，循环显示 1 分钟。随后常显正极朝右的横向电池图标，按两串 EVE INR18650-35V 的电压曲线估算电量，从左向右连续填充，最多十列。电压读数缺失时图标内显示横线。两种显示均使用约 30% 亮度。
+- The startup LED matrix shows the first IPv4 octet first. Digits and dots move left one column every 150 ms for one minute. A horizontal battery icon with its positive terminal on the right then stays on and fills up to ten columns from left to right using the 2S EVE INR18650-35V voltage curve. A dash inside the icon indicates missing voltage. Both displays use about 30% brightness.
+
+</details>
+
 ## 0.3.9
 
 站立 IMU 标定的陀螺仪单轴零偏上限从 20 °/s 调整为 100 °/s，以支持静止读数偏高的板子。标定先检查采样波动，再检查零偏；检测到移动时会重新采样。

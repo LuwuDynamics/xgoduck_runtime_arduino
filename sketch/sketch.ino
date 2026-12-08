@@ -244,7 +244,7 @@ static void receiveServo(MsgPack::bin_t<uint8_t> bytes) {
 
 static void fillRawPacket(RawPacket &r) {
   memcpy(r.magic, "DQR2", 4);
-  r.mask = servoRxMask;
+  r.mask = (hostMode == HOST_CAL) ? servoCalibrationMask() : servoRxMask;
   k_mutex_lock(&motorsMu, K_FOREVER);
   r.heldMask = calHeldMask;
   for (unsigned i = 0; i < NUM_MOTORS; ++i) {
@@ -289,7 +289,7 @@ static void applyCalOp(const CalPositionsPacket &request) {
       break;
     case CAL_CENTER_ONE:
       if (hostMode != HOST_CAL || calIndex != 0xFF || calBatch.command.op ||
-          (calHeldMask & (1u << pkt.index)) || !(servoRxMask & (1u << pkt.index))) {
+          (calHeldMask & (1u << pkt.index)) || !(servoCalibrationMask() & (1u << pkt.index))) {
         publishCalReply(pkt.seq, pkt.index, false);
         break;
       }
@@ -304,9 +304,14 @@ static void applyCalOp(const CalPositionsPacket &request) {
       calNextUs = micros();
       break;
     case CAL_CENTER_ALL:
-    case CAL_SET_POSITIONS:
+    case CAL_SET_POSITIONS: {
+      // Stage 1 (CAL_CENTER_ALL -> 2048) accepts out-of-range raw positions so
+      // 0x0B can clear them; Stage 2 (CAL_SET_POSITIONS) requires strict 0..4095
+      // readback proving Stage 1 actually brought every servo in range.
+      const uint16_t present =
+          (pkt.op == CAL_CENTER_ALL) ? servoCalibrationMask() : servoRxMask;
       if (hostMode != HOST_CAL || calIndex != 0xFF || calBatch.command.op || calHeldMask ||
-          servoRxMask != (1u << NUM_MOTORS) - 1u) {
+          present != (1u << NUM_MOTORS) - 1u) {
         publishCalReply(pkt.seq, CAL_ALL_JOINTS, false);
         break;
       }
@@ -315,6 +320,7 @@ static void applyCalOp(const CalPositionsPacket &request) {
       calBatchIndex = 0;
       calBatchNextUs = micros() + CAL_BATCH_INTERVAL_US;
       break;
+    }
   }
 }
 
@@ -353,6 +359,15 @@ static void advanceCalibration() {
     ++calMidCount;
     calNextUs = micros() + (calMidCount == CAL_MID_REPEATS
         ? CAL_MID_SETTLE_US : CAL_MID_INTERVAL_US);
+    return;
+  }
+  // Verify 0x0B actually brought the encoder near 2048 before enabling torque,
+  // so a failed write or broken encoder can never violently snap the joint.
+  uint16_t centeredPos = 0;
+  if (!readServoPresent(id, centeredPos) ||
+      centeredPos < CAL_HOLD_POS - 128 || centeredPos > CAL_HOLD_POS + 128) {
+    publishCalReply(calSeq, calIndex, false);
+    calIndex = 0xFF;
     return;
   }
   // Only this servo is loaded. No goals are written for other joints.
@@ -625,9 +640,11 @@ static void applyServoOp(const ServoPacket &pkt, bool torqueEnabled) {
       if (hostMode != HOST_SERVO_DEBUG) { reply.ok = 0; break; }
       uint16_t pos = 0;
       uint8_t kp = 0, kd = 0;
-      reply.ok = readServoPresent(pkt.targetId, pos, false, SETUP_READ_ATTEMPTS) &&
-                 readServoGains(pkt.targetId, kp, kd, ADDR_PERM_KP_KD, SETUP_READ_ATTEMPTS);
-      reply.rawPos = pos;
+      const bool posOk = readServoPresentRaw(pkt.targetId, pos, SETUP_READ_ATTEMPTS);
+      const bool gainsOk = readServoGains(pkt.targetId, kp, kd, ADDR_PERM_KP_KD, SETUP_READ_ATTEMPTS);
+      reply.ok = gainsOk;
+      reply.posUnavailable = posOk ? 0 : 1;
+      reply.rawPos = posOk ? pos : 0;
       reply.kp = kp; reply.kd = kd;
       break;
     }
@@ -807,7 +824,7 @@ static void controlTask(void*, void*, void*) {
     const bool publishImuOk = sampledImu.sample.ok && sampledImu.seq &&
                              (uint32_t)(sampleUs - sampledImu.sampleUs) <= IMU_STALE_US;
     StatePacket s = {};
-    memcpy(s.magic, "DQS2", 4); s.version = 2;
+    memcpy(s.magic, "DQS2", 4); s.version = 3;
     s.flags = (publishImuOk ? 1 : 0) | (enabled ? 2 : 0) | (timedOut ? 4 : 0) |
               ((hostMode == HOST_CAL) ? 8 : 0) | ((hostMode == HOST_SERVO_DEBUG) ? 16 : 0);
     s.servoMask = servoRxMask; s.seq = ++seq; s.sampleUs = sampleUs; s.imuUs = sampledImu.sampleUs;
@@ -1041,6 +1058,15 @@ void setup() {
   // Thumb JUMP24 range; the Uno Q extension loader rejects it with ENOEXEC.
   asm volatile("nop" ::: "memory");
 }
+static uint32_t readStartupBusVoltageMv() {
+  // Use the existing median of this servo read cycle, without querying the bus again.
+  k_mutex_lock(&stateMu, K_FOREVER);
+  const uint32_t mv = diagnosticSnapshot.servoBusVoltageMv;
+  const uint32_t ageUs = micros() - snapshot.sampleUs;
+  k_mutex_unlock(&stateMu);
+  return ageUs < 100000u ? mv : 0;
+}
+
 void loop() {
   serviceStartupIpDisplay();
   delay(100);

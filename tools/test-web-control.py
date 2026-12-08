@@ -86,6 +86,7 @@ class WebControlTest(unittest.TestCase):
         c._imu_source_us, c._imu_source_time = None, 0.
         c.diagnostics, c.diagnostic_time = {}, float('-inf')
         c.battery_phase, c.battery_since = 'normal', None
+        c.charge_reminded, c.charge_since = False, None
         c.pick_active, c.pick_phi = False, 0.
         c.policy_needs_reset = False
         c.last_error = ''

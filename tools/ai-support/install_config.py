@@ -20,6 +20,8 @@ Type=simple
 ExecStart=/usr/bin/python3 /usr/local/lib/xgoduck-ai-support/ai_server.py --socket {quote(Path(root) / 'data/gamepad.sock')} --device-id {identity.upper()} --app-root {quote(root)}
 Restart=on-failure
 RestartSec=3
+CPUAffinity=2 3
+Nice=10
 NoNewPrivileges=true
 ProtectSystem=strict
 ReadWritePaths={quote(Path(root) / 'data')}
@@ -71,4 +73,9 @@ Wants=xgoduck-ai-hardware.service xgoduck-ai-usb-startup.service
 
 [Service]
 {prepare}
+''')
+    router_dropin = system / 'arduino-router.service.d'
+    router_dropin.mkdir(parents=True, exist_ok=True)
+    (router_dropin / 'xgoduck-ai.conf').write_text('''[Service]
+CPUAffinity=1
 ''')

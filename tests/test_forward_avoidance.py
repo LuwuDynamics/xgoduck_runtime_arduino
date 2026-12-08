@@ -350,13 +350,16 @@ class ForwardControllerTest(unittest.TestCase):
         cockpit, driver = self.access.cockpit_motion, 'a' * 24
         with self.assertRaisesRegex(ValueError, 'exceeds bounds'):
             cockpit(driver, 1, 'begin', [.4, 0., 0.])
+        self.assertTrue(cockpit(driver, 1, 'begin', [.2, -.3, 1.])['ok'])
+        self.assertEqual(self.c.twist, [.2, -.3, 1.])
+        cockpit(driver, 2, 'release')
         self.access.web_roller(True)
-        for seq, sign in enumerate((1, -1), start=1):
+        for seq, sign in enumerate((1, -1), start=3):
             self.assertTrue(cockpit(driver, seq, 'begin', [sign*.4, .2, sign*1.])['ok'])
             self.assertEqual(self.c.twist, [sign*.4, 0., sign*.45])
         with self.assertRaisesRegex(ValueError, 'exceeds bounds'):
-            cockpit(driver, 3, 'drive', [.401, 0., 0.])
-        cockpit(driver, 4, 'release')
+            cockpit(driver, 5, 'drive', [.401, 0., 0.])
+        cockpit(driver, 6, 'release')
         self.assertEqual(self.c.twist, [0., 0., 0.])
 
     def test_cockpit_stops_on_release_expiry_and_feedback_loss(self):

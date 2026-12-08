@@ -7,7 +7,8 @@
   <link rel="icon" type="image/png" href="/xgo-favicon.png">
   <link rel="stylesheet" href="style.css">
   <link rel="stylesheet" href="media.css">
-  <link rel="stylesheet" href="gamepad.css">
+  <link rel="stylesheet" href="gamepad.css?v=cockpit-no-usb">
+  <script>if(new URLSearchParams(location.search).get('cockpit')==='1')document.documentElement.classList.add('cockpit-embed');</script>
 </head>
 <body>
 <main>
@@ -46,9 +47,11 @@
     <div id="devices" class="device-list"></div>
     <p class="small" id="empty"></p>
     <details class="pair-help">
-      <summary data-i18n="gamepadPairHelp">Pairing help</summary>
-      <p class="small" data-i18n="gamepadPairXbox"></p>
-      <p class="small" data-i18n="gamepadPairSwitch"></p>
+      <summary data-i18n="gamepadPairHelp">Usage help</summary>
+      <p class="small" data-i18n="gamepadHelpPair"></p>
+      <p class="small" data-i18n="gamepadHelpEnable"></p>
+      <p class="small" data-i18n="gamepadHelpBind"></p>
+      <p class="small" data-i18n="gamepadHelpTip"></p>
     </details>
   </section>
   <div class="audio-grid">
@@ -96,8 +99,8 @@
     </section>
   </div>
 </main>
-<script src="gamepad-i18n.js?v=gamepad-bindings"></script>
-<script src="mobile-i18n.js?v=gamepad-language"></script>
-<script src="gamepad.js?v=connect-status"></script>
+<script src="gamepad-i18n.js?v=usage-help"></script>
+<script src="mobile-i18n.js?v=pad-toggle"></script>
+<script src="gamepad.js?v=cockpit-sync"></script>
 </body>
 </html>

@@ -15,6 +15,7 @@ SERVICE = ROOT + '/service0'
 AD = ROOT + '/advertisement0'
 UUID = '0000{}-0000-1000-8000-00805f9b34fb'
 READ = PropertyAccess.READ
+WRITE = PropertyAccess.WRITE
 
 
 async def close_bus(bus):
@@ -35,6 +36,7 @@ class Advertisement(ServiceInterface):
     def __init__(self, name):
         super().__init__('org.bluez.LEAdvertisement1')
         self.local_name = name
+        self.tx_power = None
 
     @dbus_property(access=READ)
     def Type(self) -> 's':
@@ -55,6 +57,14 @@ class Advertisement(ServiceInterface):
     @dbus_property(access=READ)
     def MaxInterval(self) -> 'u':
         return 40
+
+    @dbus_property(access=WRITE)
+    def TxPower(self) -> 'n':
+        return 0
+
+    @TxPower.setter
+    def TxPower(self, value: 'n'):
+        self.tx_power = value
 
     @method()
     def Release(self):
@@ -221,16 +231,25 @@ class Peripheral:
         self.paths.clear()
 
 
+WIFI_POLL_ACTIVE_S = 2.0
+WIFI_POLL_IDLE_S = 10.0
+
+
 class SetupManager:
     """Runs in an asyncio thread of the existing host hardware service."""
     def __init__(self, identity, wifi=None, peripheral=Peripheral, app_root=None,
-                 default_file='/var/lib/arduino-app-cli/default.app', run=run_command):
+                 default_file='/var/lib/arduino-app-cli/default.app', run=run_command,
+                 poll_sleep_s=1.0, active_poll_s=WIFI_POLL_ACTIVE_S, idle_poll_s=WIFI_POLL_IDLE_S):
         self.wifi = wifi or Wifi()
         self.peripheral = peripheral(identity, self.wifi, self.event)
         self.lock = threading.Lock()
         self.desired, self.closing = True, False
         self.app_root = Path(app_root).resolve() if app_root else None
         self.default_file, self.run_command = Path(default_file), run
+        self.poll_sleep_s = float(poll_sleep_s)
+        self.active_poll_s = float(active_poll_s)
+        self.idle_poll_s = float(idle_poll_s)
+        self._network_due = 0.0
         self.app_seen, self.restarted, self.setup_completed = False, False, False
         self.state = dict(advertising=False, requested=True, name=self.peripheral.name,
                           device_id=identity.upper(), event='', event_id=0, error='',
@@ -252,6 +271,7 @@ class SetupManager:
         with self.lock:
             self.desired = enabled
             self.app_seen = True
+            self._network_due = 0.0
             self.state['requested'] = enabled
 
     async def recover_default_app(self):
@@ -277,11 +297,20 @@ class SetupManager:
         try:
             while not self.closing:
                 await self.recover_default_app()
-                network = await self.wifi.status()
-                with self.lock:
-                    self.state['network'] = network
-                    desired, advertising = self.desired, self.state['advertising']
                 now = asyncio.get_running_loop().time()
+                with self.lock:
+                    desired, advertising = self.desired, self.state['advertising']
+                    due = self._network_due
+                if now >= due:
+                    network = await self.wifi.status()
+                    now = asyncio.get_running_loop().time()
+                    connected = bool(network.get('connected'))
+                    with self.lock:
+                        self.state['network'] = network
+                        desired, advertising = self.desired, self.state['advertising']
+                        interval = self.active_poll_s if (desired or advertising or not connected) else self.idle_poll_s
+                        if self._network_due == due:
+                            self._network_due = now + interval
                 if advertising and not await self.peripheral.healthy():
                     await self.peripheral.stop()
                     advertising = False
@@ -300,6 +329,6 @@ class SetupManager:
                     await self.peripheral.stop()
                     with self.lock:
                         self.state['advertising'] = False
-                await asyncio.sleep(1)
+                await asyncio.sleep(self.poll_sleep_s)
         finally:
             await self.peripheral.stop()

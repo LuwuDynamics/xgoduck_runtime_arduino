@@ -32,7 +32,7 @@ class AudioSettingsTest(unittest.TestCase):
         self.config = VoiceConfig(Path(temp.name) / 'settings.json')
 
     def test_aec_output_headroom_is_opt_in_bounded_and_preserves_other_gains(self):
-        self.assertEqual(self.config.get()['aec_output_headroom_db'], 0)
+        self.assertEqual(self.config.get()['aec_output_headroom_db'], 12)
         self.config.update({'volume':100, 'output_gain_db':6, 'input_gain_db':3})
         for value in (0, 6, 12, 18, 3.5):
             self.config.update({'aec_output_headroom_db':value})
@@ -72,6 +72,25 @@ class AudioSettingsTest(unittest.TestCase):
         self.assertEqual(list(array.array('h',transform(raw))),[-2500,0,2500])
         volume.apply(0)
         self.assertEqual(transform(raw), bytes(len(raw)))
+
+    def test_aec_headroom_progressive_knee_keeps_low_volume_at_zero_db_and_ramps_high_volume(self):
+        self.config.update({'volume': 60, 'output_gain_db': 0})
+        volume = Volume(self.config, cards=lambda: CARDS, run=Mock())
+        transform = aec_playback_transform(volume, 12.041199826559248, lambda: True, knee_volume=60)
+        raw = array.array('h', [-20000, 0, 20000]).tobytes()
+        # <= 60 stays 0 dB untouched.
+        for low in (20, 50, 60):
+            volume.apply(low)
+            self.assertEqual(transform(raw), raw)
+        # Midpoint (80) gets half the dB (~6.02 dB -> 0.5x amplitude).
+        volume.apply(80)
+        self.assertEqual(list(array.array('h', transform(raw))), [-10000, 0, 10000])
+        # Max (100) gets full headroom_db (~12.04 dB -> 0.25x amplitude).
+        volume.apply(100)
+        self.assertEqual(list(array.array('h', transform(raw))), [-5000, 0, 5000])
+        for bad in (True, -1, 100, '60'):
+            with self.assertRaises(ValueError):
+                aec_playback_transform(volume, 6, lambda: True, knee_volume=bad)
 
     def test_capture_auto_gain_opt_in_and_unsupported_control(self):
         run = Mock()
@@ -362,24 +381,25 @@ class AudioHandoffTest(unittest.TestCase):
         self.assertEqual(source.read_bytes(), original)
 
     def test_battery_announcement_waits_for_configured_clip_to_finish(self):
-        for language in ('cn', 'en'):
-            with self.subTest(language=language):
-                self.config.update({'language': language})
-                with patch('voice_media.usb_audio_cards', return_value=CARDS), \
-                     patch('voice_media.subprocess.Popen') as popen, \
-                     patch.object(self.bench, 'finish_audio', side_effect=lambda proc, kind, log: log.close()):
-                    proc = popen.return_value
-                    proc.wait.return_value = 0
-                    self.bench.play_battery_warning()
-                    proc.wait.assert_called_once_with(timeout=9)
-                    clip = Path(popen.call_args.args[0][-1])
-                    self.assertEqual(clip.name, f'low-battery-{language}.wav')
-                    with wave.open(str(clip), 'rb') as audio:
-                        self.assertEqual((audio.getnchannels(), audio.getsampwidth(), audio.getframerate()),
-                                         (1, 2, 24000))
-                        self.assertLess(audio.getnframes() / audio.getframerate(), 9)
-                    self.gate.release(self.bench.audio_tokens.pop(proc))
-                    self.bench.audio = None
+        for cue in ('charge-reminder', 'low-battery'):
+            for language in ('cn', 'en'):
+                with self.subTest(language=language, cue=cue):
+                    self.config.update({'language': language})
+                    with patch('voice_media.usb_audio_cards', return_value=CARDS), \
+                         patch('voice_media.subprocess.Popen') as popen, \
+                         patch.object(self.bench, 'finish_audio', side_effect=lambda proc, kind, log: log.close()):
+                        proc = popen.return_value
+                        proc.wait.return_value = 0
+                        self.bench.play_battery_warning(reminder=cue == 'charge-reminder')
+                        proc.wait.assert_called_once_with(timeout=9)
+                        clip = Path(popen.call_args.args[0][-1])
+                        self.assertEqual(clip.name, f'{cue}-{language}.wav')
+                        with wave.open(str(clip), 'rb') as audio:
+                            self.assertEqual((audio.getnchannels(), audio.getsampwidth(), audio.getframerate()),
+                                             (1, 2, 24000))
+                            self.assertLess(audio.getnframes() / audio.getframerate(), 9)
+                        self.gate.release(self.bench.audio_tokens.pop(proc))
+                        self.bench.audio = None
 
     def test_failed_open_or_cancelled_tts_releases_gate(self):
         with patch('voice_media.usb_audio_cards', return_value=[]):

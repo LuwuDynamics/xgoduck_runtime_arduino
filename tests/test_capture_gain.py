@@ -126,7 +126,7 @@ async def check():
         assert abs(audio.input_transform.__self__.gain - 10**.3) < 1e-8
         assert app.config['wakeword']['shared_capture'] is True
         args = app.config['audio_factory'].call_args.kwargs
-        assert args['prebuffer_ms'] == 1000 and args['output_latency'] == .5
+        assert args['prebuffer_ms'] == 360 and args['output_latency'] == .5
         assert args['input_latency'] == .32 and args['input_device'] == 0
         with patch.object(runtime.volume, 'pcm', return_value=b'processed') as volume:
             assert audio.output_transform(b'input') == b'processed'

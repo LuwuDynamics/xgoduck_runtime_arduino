@@ -17,17 +17,24 @@ DEFAULT_BINDINGS = dict(walk='start', hold='south', off='east', pick=None, roula
                         sit=None, roller=None, left_kick=None, right_kick=None) | dict.fromkeys(SOUND_BINDINGS)
 BUTTON_NAMES = ('south', 'east', 'north', 'west', 'lb', 'rb', 'back', 'start', 'guide', 'ls', 'rs',
                 'lt', 'rt', 'f1', 'f3', 'up', 'down', 'left', 'right')
+ROLLER_YAW_LIMIT = .45
+TWIST_KEEP = .75
+TWIST_ZERO_EPS = .02
 
 
 def motion_from_input(data, roller=False):
     a = data['axes']
     forward = -a['ly']
-    vx = forward * (.4 if roller else .18 if forward < 0 else .2)
-    return [vx, -a['lx'] * (0. if roller else .3), -a['rx'] * (.25 if roller else 1.)]
+    vx = forward * (.4 if roller else .2)
+    return [vx, 0. if roller else -a['lx'] * .3, -a['rx'] * (ROLLER_YAW_LIMIT if roller else 1.)]
 
 
 class GamepadControl:
-    def __init__(self, controller, client, bindings_path=None, *, play_sound=None):
+    on_action = None
+    _smoothed_twist = (0., 0., 0.)
+    _roller_releasing = False
+
+    def __init__(self, controller, client, bindings_path=None, *, play_sound=None, on_action=None):
         self.controller, self.client = controller, client
         self.enabled = False
         self.wait_for_neutral = False
@@ -35,8 +42,12 @@ class GamepadControl:
         self.buttons = {}
         self.error = ''
         self.play_sound = play_sound
+        self.on_action = on_action
+        self._smoothed_twist = [0., 0., 0.]
+        self._roller_releasing = False
         self.sound_error = ''
         self._sound_worker = None
+        self._poll_path = '/input'
         self.bindings_path = Path(bindings_path) if bindings_path else Path(__file__).resolve().parents[1] / 'data/gamepad-bindings.json'
         self.bindings = dict(DEFAULT_BINDINGS)
         self.learning = None
@@ -151,10 +162,23 @@ class GamepadControl:
         return (data.get('connected') and 0 <= time.monotonic() - data.get('stamp', 0) < .5
                 and isinstance(data.get('id'), str))
 
+    def reset_motion(self):
+        self._smoothed_twist = [0., 0., 0.]
+        self._roller_releasing = False
+
+    @staticmethod
+    def _smooth_twist(previous, target):
+        smoothed = []
+        for old, goal in zip(previous, target):
+            value = TWIST_KEEP * old + (1. - TWIST_KEEP) * goal
+            smoothed.append(0. if goal == 0. and abs(value) < TWIST_ZERO_EPS else value)
+        return smoothed
+
     def release(self, reason='', stop=True):
         with self.controller.lock:
             active = self.enabled
             self.enabled = False
+            self.reset_motion()
             self.error = reason
             if self.controller.input_source == 'gamepad':
                 self.controller.input_source = 'web'
@@ -184,6 +208,7 @@ class GamepadControl:
                 self.controller.generation += 1
                 self.controller.input_source = 'gamepad'
             self.wait_for_neutral = False
+            self.reset_motion()
             self.identity, self.buttons = data['id'], dict(data['buttons'])
             self.enabled, self.error = True, ''
 
@@ -193,14 +218,18 @@ class GamepadControl:
             case 'walk':
                 if controller.sitstand_phase == 'sit':
                     controller.set_sitstand('stand')
-                else:
-                    controller.set_mode('policy')
+                    return 'stand'
+                controller.set_mode('policy')
+                return 'walk_mode'
             case 'hold':
                 controller.set_mode('hold')
+                return 'hold'
             case 'pick':
                 controller.start_pick()
+                return 'pick'
             case 'roulade':
                 controller.start_roulade()
+                return 'roulade'
             case 'sit' | 'left_kick' | 'right_kick':
                 if (controller.mode not in ('hold', 'policy') or not controller.feedback
                         or not controller.feedback.enabled):
@@ -209,9 +238,11 @@ class GamepadControl:
                     controller.set_sitstand('sit')
                 else:
                     controller.start_kick(action.removesuffix('_kick'))
+                return action
             case 'roller':
                 controller.set_roller_mode(not controller.roller_mode)
                 self.wait_for_neutral = True
+                return 'roller'
 
     def _start_sound(self, kind):
         if self.play_sound is None:
@@ -248,10 +279,16 @@ class GamepadControl:
             pressed = {name for name, down in buttons.items() if down and not self.buttons.get(name)}
             self.buttons = dict(buttons)
             try:
-                if buttons.get(self.bindings['off']):
+                stopped = bool(buttons.get(self.bindings['off']))
+                action_taken = False
+                if stopped:
+                    self.reset_motion()
                     self.controller.set_mode('off')
                     self.controller.input_source = 'gamepad'
+                    if self.on_action is not None:
+                        self.on_action('off')
                     self.error = ''
+                    action_taken = True
                 else:
                     for action, button in self.bindings.items():
                         if button not in pressed:
@@ -259,35 +296,64 @@ class GamepadControl:
                         if action in SOUND_BINDINGS:
                             self._start_sound(SOUND_BINDINGS[action])
                             break
-                        self._run_binding(action)
+                        kind = self._run_binding(action)
+                        self.reset_motion()
+                        if self.on_action is not None:
+                            self.on_action(kind)
                         self.error = ''
+                        action_taken = True
                         if self.controller.input_source != 'gamepad':
                             self.controller.twist = [0.] * 3
                             self.controller.generation += 1
                             self.controller.input_source = 'gamepad'
                         break
-                twist = motion_from_input(data, roller=self.controller.roller_mode)
+                target = [0., 0., 0.] if stopped else motion_from_input(data, roller=self.controller.roller_mode)
                 if self.wait_for_neutral:
-                    if any(twist):
+                    self.reset_motion()
+                    if any(target):
                         return
                     self.wait_for_neutral = False
+                if any(target):
+                    self._roller_releasing = False
+                roller_release = (not action_taken and bool(self.controller.roller_mode)
+                                  and not any(target)
+                                  and (bool(self._smoothed_twist[0]) or self._roller_releasing))
+                if roller_release:
+                    self._smoothed_twist = [0., 0., 0.]
+                    self._roller_releasing = True
+                    twist = [0., 0., 0.]
+                else:
+                    self._roller_releasing = False
+                    twist = self._smoothed_twist = self._smooth_twist(self._smoothed_twist, target)
                 if self.controller.input_source == 'web' and any(twist):
                     self.controller.input_source = 'gamepad'
-                if self.controller.roller_mode and not any(twist) and not any(buttons.values()):
-                    self.controller.command(twist=twist, source='gamepad', roller_release=True)
-                else:
-                    self.controller.command(twist=twist, source='gamepad')
+                result = self.controller.command(
+                    twist=twist, source='gamepad',
+                    **({'roller_release': True} if roller_release else {}),
+                )
+                if roller_release:
+                    gliding = (result.get('roller_gliding') if isinstance(result, dict)
+                               else bool(vars(self.controller).get('_roller_pose')))
+                    if not gliding:
+                        self._roller_releasing = False
             except ValueError as e:
                 self.error = str(e)
+
+    def _poll_input(self):
+        poll_path = getattr(self, '_poll_path', '/input')
+        r = self.client.get(poll_path)
+        if getattr(r, 'status_code', 200) == 404 and poll_path == '/input':
+            self._poll_path = '/status'
+            r = self.client.get('/status')
+        r.raise_for_status()
+        return r.json()['input']
 
     def run(self):
         while not self.stop_event.wait(.05):
             if not self.enabled and not self.learning:
                 continue
             try:
-                r = self.client.get('/status')
-                r.raise_for_status()
-                self.consume(r.json()['input'])
+                self.consume(self._poll_input())
             except Exception:
                 with self.controller.lock:
                     self.learning = None
@@ -301,11 +367,11 @@ class GamepadControl:
         self.client.close()
 
 
-def register_gamepad(ui, controller, *, play_sound=None):
+def register_gamepad(ui, controller, *, play_sound=None, on_action=None):
     path = os.environ.get('DUCK_GAMEPAD_SOCKET', str(Path(__file__).resolve().parents[1] / 'data/gamepad.sock'))
     client = httpx.Client(transport=httpx.HTTPTransport(uds=path), base_url='http://gamepad',
                           timeout=httpx.Timeout(.5, connect=.3), trust_env=False)
-    control = GamepadControl(controller, client, play_sound=play_sound)
+    control = GamepadControl(controller, client, play_sound=play_sound, on_action=on_action)
     original = ui.app.router.lifespan_context
 
     @asynccontextmanager

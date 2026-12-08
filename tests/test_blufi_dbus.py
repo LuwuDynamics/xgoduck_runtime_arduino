@@ -103,6 +103,8 @@ class GattRoundTripTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(advertisement['LocalName'].value, 'XGO-DuckABCD')
                 self.assertEqual(advertisement['Type'].value, 'peripheral')
                 self.assertEqual(advertisement['ServiceUUIDs'].value, ['0000ffff-0000-1000-8000-00805f9b34fb'])
+                self.assertNotIn('TxPower', advertisement)
+                await properties.call_set('org.bluez.LEAdvertisement1', 'TxPower', Variant('n', 7))
                 intro = await phone.introspect(owner, SERVICE + '/notify')
                 notify = phone.get_proxy_object(owner, SERVICE + '/notify', intro)
                 notify.get_interface('org.freedesktop.DBus.Properties').on_properties_changed(

@@ -9,25 +9,71 @@ const servoAlarmBits = [
   [0x08, 'Overcurrent', '过流'],
 ];
 const hexByte = value => '0x' + value.toString(16).toUpperCase().padStart(2, '0');
-function showServoAlarms(alarms) {
-  const entries = Object.entries(alarms || {}).filter(([, alarm]) => alarm.code > 0);
-  $('servo-alarms').hidden = entries.length === 0;
-  if (entries.length) setText('servo-alarms', () => {
-    const items = entries.map(([id, alarm]) => {
-      const meanings = [];
-      let unknown = alarm.code;
-      for (const [bit, en, zh] of servoAlarmBits) {
-        if (alarm.code & bit) meanings.push(t(en, zh));
-        unknown &= ~bit;
-      }
-      if (!meanings.length) meanings.push(t('Unknown alarm', '未知报警'));
-      else if (unknown) meanings.push(t('Unknown flag', '未知报警位') + ' ' + hexByte(unknown));
-      const when = alarm.active ? t('current', '当前') : t('last 2 s', '最近 2 秒');
-      return `ID ${id} · ${meanings.join(t(' + ', '、'))} · ${hexByte(alarm.code)} (${when})`;
-    });
-    return t('Servo alarm', '舵机报警') + '　' + items.join(' / ');
-  });
+function alarmDetails(entries, hiddenBits = 0) {
+  return entries.map(([id, alarm]) => {
+    const meanings = [];
+    let unknown = alarm.code;
+    for (const [bit, en, zh] of servoAlarmBits) {
+      if ((alarm.code & ~hiddenBits) & bit) meanings.push(t(en, zh));
+      unknown &= ~bit;
+    }
+    if (!meanings.length) meanings.push(t('Unknown alarm', '未知报警'));
+    else if (unknown) meanings.push(t('Unknown flag', '未知报警位') + ' ' + hexByte(unknown));
+    const when = alarm.active ? t('current', '当前') : t('last 2 s', '最近 2 秒');
+    return `ID ${id} · ${meanings.join(t(' + ', '、'))} · ${hexByte(alarm.code)} (${when})`;
+  }).join(' / ');
 }
+
+function showEncoderAlarms(encoders) {
+  const entries = Object.entries(encoders);
+  const details = $('servo-encoder');
+  details.hidden = !entries.length;
+  if (entries.length) {
+    details.setAttribute('data-recent', String(!entries.some(([, alarm]) => alarm.active)));
+    setText('servo-encoder-ids', () => entries.map(([id, alarm]) =>
+      `ID ${id} · ${alarm.active ? t('Reporting now', '当前上报') : t('Reported in the last 5 s', '最近 5 秒上报过')}`).join(' / '));
+  } else {
+    details.open = false;
+  }
+  const warnings = entries.filter(([, alarm]) => ['persistent', 'repeated'].includes(alarm.level));
+  $('encoder-warning').hidden = !warnings.length;
+  if (warnings.length) setText('encoder-warning', () => warnings.map(([id, alarm]) =>
+    `ID ${id} · ${alarm.level === 'persistent' ? t('Persistent encoder fault', '编码器持续异常')
+      : t('Repeated encoder faults', '编码器反复报异常')}`).join(' / ') + t('. Check the indicated servos.', '。请检查对应舵机。'));
+}
+
+function showServoAlarms(alarms, encoders) {
+  const entries = Object.entries(alarms || {}).filter(([, alarm]) => alarm.code > 0);
+  // Older boards expose only the status byte, without episode history.
+  showEncoderAlarms(encoders ?? Object.fromEntries(entries.filter(([, alarm]) => alarm.code & 0x02)));
+  const currents = entries.filter(([, alarm]) => (alarm.code & ~0x02) === 0x08);
+  const faults = entries.filter(([, alarm]) => alarm.code & ~(0x02 | 0x08));
+  const details = $('servo-current');
+  details.hidden = !currents.length;
+  if (currents.length) {
+    const active = currents.some(([, alarm]) => alarm.active);
+    details.setAttribute('data-recent', String(!active));
+    setText('servo-current-label', () => active ? t('High current', '电流偏高') : t('Recent high current', '刚才电流偏高'));
+    setText('servo-current-ids', () => alarmDetails(currents, 0x02));
+  } else {
+    details.open = false;
+  }
+  $('servo-alarms').hidden = !faults.length;
+  if (faults.length) setText('servo-alarms', () => t('Servo alarm', '舵机报警') + '　' + alarmDetails(faults, 0x02));
+}
+
+function showFirstControlTip() {
+  const key = 'xgoduck.singleControlTipSeen';
+  try {
+    if (localStorage.getItem(key)) return;
+    localStorage.setItem(key, '1');
+  } catch (_) { /* Storage may be unavailable in private browsing. */ }
+  const help = $('single-control-help');
+  setText('single-control-text', () => help.textContent);
+  $('single-control-tip').hidden = false;
+  $('dismiss-control-tip').onclick = () => { $('single-control-tip').hidden = true; };
+}
+showFirstControlTip();
 const actionLabels={
   pick:['Pick','叼东西'],roulade:['Roulade','翻滚'],sit:['Sit','坐下'],stand:['Stand','站起'],
   left_kick:['Left kick','左脚踢球'],right_kick:['Right kick','右脚踢球']
@@ -37,7 +83,7 @@ const modeLabels={
   policy:['walk','行走'],calibrate:['calibration','标定'],servo_debug:['servo setup','舵机设置'],
   sit:['sit','坐姿'],stand:['stand','正在站起'],left_kick:['left kick','左脚踢球'],right_kick:['right kick','右脚踢球']
 };
-const recoveryLabels={walk:['Walking','行走中'],default_pose:['Preparing to get up','准备起身'],getup:['Getting up','正在起身'],retreat:['Returning to default stance','正在回到默认站姿']};
+const recoveryLabels={walk:['Walking','行走中'],default_pose:['Preparing to get up','准备起身'],getup:['Getting up','正在起身']};
 const serverMessages=new Map([
   ['Request failed.','请求失败。'],
   ['Could not read robot status.','暂时无法读取小鸭状态。'],
@@ -72,8 +118,6 @@ const serverMessages=new Map([
   ['required servo feedback / IMU missing','缺少必要的舵机或 IMU 反馈。'],
   ['STM32 feedback timed out; motion paused, holding last targets','STM32 反馈超时，运动已暂停，舵机保持上一次目标位置。'],
   ['sensor feedback lost; disarmed','IMU 姿态反馈中断，舵机已卸力','IMU attitude feedback interrupted. Servos disarmed.'],
-  ['Servo stalled; returning to the default stance.','检测到舵机持续过流且未转动，正在回到默认站姿。'],
-  ['Stall recovery stopped; torque off. Support the duck and select Walk / get up.','脱困停止，舵机已卸力。请扶稳小鸭，再点「行走 / 起身」。'],
   ['MCU released torque during the feedback pause','反馈中断期间，STM32 已卸力。'],
   ['calibrate/servo_debug heartbeat lost; exited','标定或舵机设置页面失去连接，已退出当前模式。'],
   ['exit calibrate/servo_debug first','请先退出标定或舵机设置。'],
@@ -237,6 +281,8 @@ $('stop').onclick=()=>{zero();setMode('off')};
 const keys=new Set(), sticks={left:{x:0,y:0},right:{x:0,y:0}}, resetSticks=[];
 let motion=[0,0,0], targetMotion=[0,0,0];
 let rollerReleasing=false, stopPending=false;
+let lastCommandAt=-Infinity;
+const IDLE_HEARTBEAT_MS=300;
 const deadzone=v=>Math.abs(v)<=.15?0:v;
 function updateMotion(){
   if(kickActive||imuCalibrationActive){targetMotion=[0,0,0];return;}
@@ -269,7 +315,8 @@ async function sendCommand(){
   stopPending=false;
   const rollerRelease=rollerReleasing&&!stop;
   const idleHeartbeat=!stop&&!rollerRelease&&!motion.some(Boolean)&&!targetMotion.some(Boolean);
-  motion=motion.map((old,i)=>{const value=.75*old+.25*targetMotion[i];return targetMotion[i]===0&&Math.abs(value)<.001?0:value;});
+  lastCommandAt=performance.now();
+  motion=motion.map((old,i)=>{const value=.75*old+.25*targetMotion[i];return targetMotion[i]===0&&Math.abs(value)<.02?0:value;});
   showMotion();
   try{
     const result=await post('command',{twist:stop?[0,0,0]:[...motion],
@@ -391,8 +438,8 @@ function updateStartupChecks(status) {
   $('overcurrent-check-warning').hidden = !low.length;
   if (low.length) {
     setText('overcurrent-check-text', () => t(
-      `Low overcurrent threshold · ${low.join(', ')}. Recommended setting is 2 A.`,
-      `过流保护阈值偏低 · ${low.join('、')}。建议设为 2 A。`));
+      `Setting suggestion: ${low.join(', ')}. The overcurrent threshold is below the recommended 2 A.`,
+      `设置建议：${low.join('、')} 的过流保护阈值低于建议值 2 A。`));
   }
   showStartupWarnings();
   if (document.hidden || gainCheckBusy || overcurrentCheckBusy || imuState?.active
@@ -421,7 +468,7 @@ $('voltage-help').onclick=()=>{
 $('walking-help')?.addEventListener('toggle',e=>{if(e.currentTarget.open&&(keys.size||motion.some(Boolean)))zero();});
 window.addEventListener('keydown',e=>{
   if(e.defaultPrevented||e.target.closest?.('#walking-help, #hardware-check, #voltage-dialog'))return;
-  if(e.code==='Space'&&e.target===$('voltage-help'))return;
+  if(e.code==='Space'&&[ $('voltage-help'), $('servo-current-label'), $('servo-encoder-label'), $('dismiss-control-tip') ].includes(e.target))return;
   if(e.code==='Space'){if(e.target===$('language'))return;e.preventDefault();$('stop').click();return;}
   const k=e.key.toLowerCase();
   if(!e.repeat&&k.length===1&&'wasdqe'.includes(k)){keys.add(k);keyCommand();}
@@ -433,7 +480,12 @@ window.addEventListener('pagehide',()=>{
   zero(false);
   navigator.sendBeacon('/api/command',new Blob([JSON.stringify({twist:[0,0,0]})],{type:'application/json'}));
 });
-setInterval(()=>{if(!document.hidden&&!commandBusy)sendCommand();},50);
+setInterval(()=>{
+  if(document.hidden||commandBusy)return;
+  const active=stopPending||rollerReleasing||motion.some(Boolean)||targetMotion.some(Boolean);
+  if(!active&&performance.now()-lastCommandAt<IDLE_HEARTBEAT_MS)return;
+  sendCommand();
+},50);
 setInterval(async()=>{if(statusBusy||document.hidden)return;statusBusy=true;try{
 const r=await fetch('/api/status');
 if(!r.ok)throw new Error('Could not read robot status.');
@@ -441,7 +493,7 @@ const s=await r.json();
 $('rx').textContent=s.feedback_hz.toFixed(1)+' Hz';
 $('rl').textContent=s.inference_hz.toFixed(1)+' Hz';
 $('servos').textContent=(s.servo_ids?.length||0)+'/15';
-showServoAlarms(s.servo_alarms);
+showServoAlarms(s.servo_alarms, s.servo_encoder_alarms);
 setText('imu',()=>s.imu_ok?t('online','在线'):t('offline','离线'));
 const mode=s.left_kick?.active?'left_kick':s.right_kick?.active?'right_kick':s.sitstand?.active?s.sitstand.phase:s.mode;
 setText('mode',()=>{

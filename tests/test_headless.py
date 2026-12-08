@@ -551,7 +551,10 @@ class HostConfigurationTest(unittest.IsolatedAsyncioTestCase):
             unit = (target / 'xgoduck-ai-hardware.service').read_text()
             self.assertIn('Duck 100%% App/data/gamepad.sock', unit)
             self.assertIn('--device-id ' + IDENTITY, unit)
+            self.assertIn('CPUAffinity=2 3', unit)
+            self.assertIn('Nice=10', unit)
             self.assertIn('WantedBy=multi-user.target', unit)
+            self.assertIn('CPUAffinity=1', (target / 'arduino-router.service.d/xgoduck-ai.conf').read_text())
             self.assertIn('After=xgoduck-ai-hardware.service', (target / 'arduino-app-cli.service.d/xgoduck-ai.conf').read_text())
             self.assertIn('ExecStartPre=/usr/bin/python3 /usr/local/lib/xgoduck-ai-support/sketch_cache.py "/home/arduino/Duck 100%% App"',
                           (target / 'arduino-app-cli.service.d/xgoduck-ai.conf').read_text())
@@ -594,6 +597,36 @@ class HostConfigurationTest(unittest.IsolatedAsyncioTestCase):
             default.write_text(str(root / 'another-app'))
             await manager.recover_default_app()
             run.assert_not_called()
+
+    async def test_setup_manager_throttles_idle_wifi_status_polls_and_refreshes_on_request(self):
+        class FakePeripheral:
+            name = 'XGO-Duck'
+            busy = False
+            def __init__(self, *args):
+                self.started = 0
+                self.stopped = 0
+            async def start(self):
+                self.started += 1
+            async def stop(self):
+                self.stopped += 1
+            async def healthy(self):
+                return True
+
+        wifi = Mock()
+        wifi.status = AsyncMock(return_value={'available': True, 'connected': True, 'ipv4': '192.168.31.115', 'connection_uuid': 'u'})
+        manager = SetupManager(IDENTITY, wifi=wifi, peripheral=FakePeripheral,
+                               poll_sleep_s=.01, active_poll_s=.05, idle_poll_s=10.0)
+        manager.request(False)
+        task = asyncio.create_task(manager.run())
+        try:
+            await asyncio.sleep(.06)
+            self.assertEqual(wifi.status.await_count, 1)
+            manager.request(True)
+            await asyncio.sleep(.03)
+            self.assertGreaterEqual(wifi.status.await_count, 2)
+        finally:
+            manager.closing = True
+            await asyncio.wait_for(task, 1)
 
 
 class BoardSerialTest(unittest.TestCase):

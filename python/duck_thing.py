@@ -1,12 +1,15 @@
 """MCP exposes Duck capabilities only. No UART or Bridge access in this process."""
+import math
 import time
 from iot.thing import Thing, Parameter, ValueType
 from local_ipc import request
 from motion_access import command_link_ready
 from motion_feedback import feedback_ready, feedback_problem
 
-MCP_DEFAULT_LINEAR_SPEED = .1
-MCP_MAX_LINEAR_SPEED = .15
+MCP_WALK_FORWARD_SPEED = .2
+MCP_WALK_STRAFE_SPEED = .15
+MCP_WALK_STRAFE_MAX = .3
+MCP_ROLLER_FORWARD_SPEED = .4
 
 
 class DuckThing(Thing):
@@ -40,21 +43,21 @@ class DuckThing(Thing):
                         [], lambda _: self.action(kind='stand'))
         self.add_method('DefaultPose', '仅在明确要求默认姿势时使用：使能并保持预设关节角（hold），需要有效反馈',
                         [], lambda _: self.action(kind='default_pose'))
-        self.add_method('Forward', '普通前进/往前走用normal，默认0.1 m/s；用户明确快点/大点步/最快时用fast，最高0.15 m/s，不能用0.2/0.4。'
+        self.add_method('Forward', '普通前进/往前走：对齐9527控制页，行走默认0.2 m/s，滚轮默认0.4 m/s；'
                         '明确慢走或指定数值用Move。默认3秒，最长10秒；accepted只代表接受，需GetStatus查结果，'
                         'ToF可减速或正常拦停，不自动重试；起立用Stand',
                         [p('seconds', '0.1–10秒，省略默认3秒，不含排队', required=False),
-                         p('pace', 'normal默认0.1；fast仅明确快走时用0.15', ValueType.STRING, required=False)],
+                         p('pace', 'normal或fast（行走0.2，滚轮0.4）', ValueType.STRING, required=False)],
                         lambda a: self.forward(a['seconds'].get_value(), a['pace'].get_value()))
-        self.add_method('Move', '用于明确慢走、指定速度、后退或侧移；普通前进/快点/大点步/最快用Forward。'
-                        '各方向默认0.1 m/s，语音线速度最高0.15 m/s，滚轮模式也不能超过，不使用0.2/0.4。'
+        self.add_method('Move', '用于指定速度前进、后退或侧移；普通前进用Forward。'
+                        '对齐9527控制页：行走前后默认0.2（0–0.2）、侧移默认0.15（0–0.3）；滚轮前后默认0.4（0–0.4，不侧移）。'
                         '动作排队，到时归零，ToF可减速或返回正常blocked，不说工具错误、不自动重试；GetStatus确认结果',
                         [p('direction', 'forward/backward/left/right', ValueType.STRING),
-                         p('speed', 'm/s：省略默认0.1，所有方向0–0.15，快走也不可超过', required=False),
+                         p('speed', 'm/s：省略按方向默认（行走前后0.2、侧移0.15；滚轮前后0.4）', required=False),
                          p('seconds', '0.1–10秒，不含排队')],
                         lambda a: self.move(a['direction'].get_value(), a['speed'].get_value(), a['seconds'].get_value()))
-        self.add_method('Turn', '转向后归零，可排队；普通左转+1、右转-1 rad/s，默认2–3秒；Roller限±0.25。查GetStatus，不代表测得角度',
-                        [p('yaw_rate', '-1–1 rad/s；默认左转 +1、右转 -1，正值左转'), p('seconds', '0.1–10 秒，排队等待不计入')],
+        self.add_method('Turn', '转向后归零，可排队；普通左转默认+0.5、右转-0.5 rad/s（范围±1），默认2–3秒；Roller默认/限±0.45。查GetStatus，不代表测得角度',
+                        [p('yaw_rate', '-1–1 rad/s；普通默认左转 +0.5、右转 -0.5（范围 ±1）；Roller 限 ±0.45，正值左转'), p('seconds', '0.1–10 秒，排队等待不计入')],
                         lambda a: self.action(kind='turn', twist=[0, 0, a['yaw_rate'].get_value()], duration=a['seconds'].get_value()))
         self.add_method('SetHead', '站立或保持坐姿时可转头，弧度；左右扭头用head3；省略轴保持原值，不会自动回中，勿同时设四轴极值',
                         [p('head1', '颈部俯仰，±0.5 rad', required=False),
@@ -70,7 +73,7 @@ class DuckThing(Thing):
                         [], lambda _: self.action(kind='sit'))
         self.add_method('LeftKick', '左脚踢球约0.4秒；若处于坐姿会先起立，站稳后踢，查GetStatus', [], lambda _: self.action(kind='left_kick'))
         self.add_method('RightKick', '右脚踢球约0.4秒；若处于坐姿会先起立，站稳后踢，查GetStatus', [], lambda _: self.action(kind='right_kick'))
-        self.add_method('SetWalkingMode', '选择walk普通脚或roller滚轮脚；roller需用户确认有滚轮。停移动并清队列，不启动舵机；再用Stand/Forward/Move/Turn。语音线速度≤0.15；Roller转向±0.25，不侧移；坐站/踢腿时不能切换',
+        self.add_method('SetWalkingMode', '选择walk普通脚或roller滚轮脚；roller需用户确认有滚轮。停移动并清队列，不启动舵机；再用Stand/Forward/Move/Turn。行走前后≤0.2、侧移≤0.3、转向≤1；Roller前后≤0.4、转向±0.45，不侧移；坐站/踢腿时不能切换',
                         [p('mode', 'walk 普通脚；roller 滚轮脚', ValueType.STRING)],
                         lambda a: self.action(kind='walking_mode', walking_mode=a['mode'].get_value()))
         self.add_method('GetToF', '读取前方ToF距离和8×8测距阵列，单位mm；报告有效性、帧号和帧龄。'
@@ -133,24 +136,20 @@ class DuckThing(Thing):
     def forward(self, seconds=None, pace=None):
         pace = 'normal' if pace is None else pace
         if not isinstance(pace, str) or pace not in ('normal', 'fast'):
-            raise ValueError('pace must be normal (0.1 m/s) or fast (0.15 m/s)')
-        speed = MCP_DEFAULT_LINEAR_SPEED if pace == 'normal' else MCP_MAX_LINEAR_SPEED
-        return self.move('forward', speed, 3. if seconds is None else seconds)
+            raise ValueError('pace must be normal or fast')
+        return self.action(kind='move', direction='forward', pace=pace,
+                           duration=3. if seconds is None else seconds)
 
     def move(self, direction, speed, seconds):
-        directions = dict(forward=(1, 0), backward=(-1, 0), left=(0, 1), right=(0, -1))
-        if direction not in directions:
+        if direction not in ('forward', 'backward', 'left', 'right'):
             raise ValueError('invalid direction')
-        x, y = directions[direction]
-        if speed is None:
-            speed = MCP_DEFAULT_LINEAR_SPEED
-        if isinstance(speed, bool):
-            raise ValueError('speed must be numeric')
-        speed = float(speed)
-        limit = MCP_MAX_LINEAR_SPEED
-        if not 0 <= speed <= limit:
-            raise ValueError(f'speed must be 0–{limit:g} m/s for {direction}')
-        return self.action(kind='move', twist=[x*speed, y*speed, 0], duration=seconds)
+        if speed is not None:
+            if isinstance(speed, bool) or not isinstance(speed, (int, float)):
+                raise ValueError('speed must be numeric')
+            speed = float(speed)
+            if not math.isfinite(speed) or not 0 <= speed <= MCP_ROLLER_FORWARD_SPEED:
+                raise ValueError(f'speed must be 0–{MCP_ROLLER_FORWARD_SPEED:g} m/s for {direction}')
+        return self.action(kind='move', direction=direction, speed=speed, duration=seconds)
 
     def remote_move(self, direction, speed, seconds, controller_id, sequence):
         if isinstance(speed, bool) or not isinstance(speed, (int, float)) or not 0 <= speed <= 100:
@@ -158,7 +157,8 @@ class DuckThing(Thing):
         if direction not in ('forward', 'backward', 'left', 'right', 'stop'):
             raise ValueError('invalid remote direction')
         fraction = speed / 100
-        twist = dict(forward=[fraction * .15, 0, 0], backward=[-fraction * .15, 0, 0],
+        twist = dict(forward=[fraction * MCP_WALK_FORWARD_SPEED, 0, 0],
+                     backward=[-fraction * MCP_WALK_FORWARD_SPEED, 0, 0],
                      left=[0, 0, fraction], right=[0, 0, -fraction], stop=[0, 0, 0])[direction]
         return self.action(kind='move' if any(twist) else 'stop', twist=twist, duration=seconds,
                            remote=True, controller_id=controller_id, sequence=sequence)

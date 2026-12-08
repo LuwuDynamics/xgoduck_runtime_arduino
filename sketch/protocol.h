@@ -67,6 +67,7 @@ struct __attribute__((packed)) StatePacket {
   float angle[15], velocity[15], target[15];
 };
 // DQS2 appends this tail only for a state sample with a missing or abnormal reply.
+// Version 3 uses +-8 g (4096 LSB/g) accelerometer scale; versions 1-2 use +-2 g (16384 LSB/g).
 struct __attribute__((packed)) ServoReplyDetail {
   uint16_t badChecksumMask, unexpectedLengthMask;
   uint8_t error[15];  // Last nonzero, checksum-valid status byte for each ID in this read.
@@ -116,7 +117,7 @@ struct __attribute__((packed)) RawPacket {
 struct __attribute__((packed)) ServoReplyPacket {
   char magic[4];
   uint8_t op, targetId, ok;
-  union { uint8_t reserved; uint8_t protectionFlags; uint8_t testFeedbackLimit; uint8_t testTorqueOff; };
+  union { uint8_t reserved; uint8_t protectionFlags; uint8_t testFeedbackLimit; uint8_t testTorqueOff; uint8_t posUnavailable; };
   union { uint16_t rawPos; uint16_t protectionCurrent; };
   union { uint16_t centerPos; uint16_t testSession; };
   union { uint8_t kp; uint8_t testOffsetLimitDeg; };
