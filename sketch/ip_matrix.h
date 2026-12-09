@@ -89,14 +89,14 @@ static int estimateBatteryPercent(uint32_t packMv) {
 static void renderBatteryIcon(Arduino_LED_Matrix& matrix, int filledColumns) {
   uint8_t pixels[8][13] = {};
   constexpr uint8_t outlineLevel = 1;
-  for (int x = 1; x <= 10; ++x) pixels[1][x] = pixels[6][x] = outlineLevel;
+  for (int x = 1; x <= 12; ++x) pixels[1][x] = pixels[6][x] = outlineLevel;
   for (int y = 2; y <= 5; ++y) {
-    pixels[y][0] = pixels[y][11] = outlineLevel;
-    for (int x = 1; x <= filledColumns; ++x) pixels[y][x] = matrixLitLevel;
+    pixels[y][1] = pixels[y][12] = outlineLevel;
+    for (int x = 11; x >= 11-filledColumns; --x) pixels[y][x] = matrixLitLevel;
   }
-  pixels[3][12] = pixels[4][12] = outlineLevel;  // Positive terminal on the right
+  pixels[3][0] = pixels[4][0] = outlineLevel;  // Positive terminal on the top/left
   if (filledColumns < 0) {
-    for (int x = 4; x <= 7; ++x) pixels[3][x] = matrixLitLevel;
+    for (int x = 5; x <= 8; ++x) pixels[3][x] = matrixLitLevel; // Minus sign
   }
   matrix.draw(&pixels[0][0]);
 }
