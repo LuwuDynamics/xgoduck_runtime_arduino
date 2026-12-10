@@ -41,7 +41,7 @@ Complete UNO Q initial setup and connect over Wi-Fi SSH to the official Debian 1
 
 The full package installs the App and its dependencies without reflashing the OS. Its extraction directory is separate from the fixed App destination: `/var/lib/arduino-app-cli/releases/xgoduck-ai-0-3-7-unoq` for 0.3.7. If that destination exists, the installer reuses it only when `.xgoduck-full-install.sha256` exactly matches the SHA-256 of the bundled `.ard`. A separately installed `.ard`, or a repacked file with the same version, may not meet this condition. Keep a verified working installation, or handle its directory and data under an explicit reinstall request before proceeding. Do not fabricate a receipt or overwrite the directory. [Full-package instructions](docs/full-install.txt)
 
-To retain settings, first save this Duck's persistent data using the update procedure. After the full installer finishes, stop the new App and `xgoduck-ai-hardware.service`, restore the saved settings with their permissions and ownership, then start the hardware service and the new App before verification. [Migration and rollback notes (Chinese)](docs/deployment.md#更新与回退)
+To retain settings, first save this Duck's persistent data using the update procedure. After the full installer finishes, stop the new App and `xgoduck-ai-hardware.service`, restore the saved settings with their permissions and ownership, then start the hardware service and the new App before verification. [Migration and rollback notes](docs/deployment.md#updating-and-rolling-back)
 
 ### Precompiled .ard
 
@@ -68,7 +68,7 @@ Download and verify `xgoduck_ai.zip`. In App Lab, select **Apps → ＋ → Impo
 
 **Precompiled .ard and source ZIP.** Use Wi-Fi SSH for the configuration below because USB detection can interrupt the computer’s USB/ADB connection.
 
-1. For an update, support Duck and unload the servos. Stop the old App and back up its directory and `data/`. With both Apps stopped, migrate this Duck’s persistent settings, including calibration, binding and service region. [Deployment notes (Chinese)](docs/deployment.md#更新与回退)
+1. For an update, support Duck and unload the servos. Stop the old App and back up its directory and `data/`. With both Apps stopped, migrate this Duck’s persistent settings, including calibration, binding and service region. [Deployment notes](docs/deployment.md#updating-and-rolling-back)
 2. Make sure the other Apps are stopped and the board has internet access, then run the commands below as `arduino` from the actual new App directory. Use the installer output or the App CLI list to find the directory.
 
    ```sh

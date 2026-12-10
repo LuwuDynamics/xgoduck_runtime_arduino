@@ -1,5 +1,7 @@
 # XGO Duck AI 部署简表
 
+[English](#english)
+
 适用于运行官方 Debian 13 ARM64 的 Arduino UNO Q。
 
 | 安装包 | 适合谁 | 下载和安装 |
@@ -44,3 +46,54 @@ python3 tools/package-ai-app.py --full-bundle build/full
 构建完成后将 Release 的外层附件命名为 `xgoduck-ai-unoq.ard` 和 `xgoduck-ai-unoq-full.zip`。为这两个最终文件名分别生成 `.sha256` 后一起上传，把这一版设为最新 Release。只在发布时使用固定附件名，`.ard` 的内部目录仍带版本号。旧版可从 [GitHub Releases](https://github.com/LuwuDynamics/xgoduck_runtime_arduino/releases) 的对应标签获取。
 
 仅修改文档而保留版本号时，也需同步源码 ZIP、`.ard` 内的文档及 `build-manifest.json`，并把新的 `.ard` 放入全量包。全量包外层 `INSTALL.txt` 与本仓库 `docs/full-install.txt` 保持一致，更新包内 `SHA256SUMS` 及三个成品的校验文件。保留原实机测试对应的旧校验值，并注明新归档是否重新做过实机安装；仅文档重打包不能表述为新归档已通过实机重装。
+
+---
+
+# English
+
+## XGO Duck AI deployment summary
+
+For an Arduino UNO Q running the official Debian 13 ARM64 image.
+
+| Package | Who it is for | Download and install |
+| --- | --- | --- |
+| Full first-install ZIP (about 470 MB) | A new board, or one that was just reflashed | [Release asset](https://github.com/LuwuDynamics/xgoduck_runtime_arduino/releases/latest/download/xgoduck-ai-unoq-full.zip). Verify the checksum, copy it to the UNO Q with SCP, unzip it, and run `bash install.sh` as the `arduino` user following `INSTALL.txt`. |
+| Precompiled `.ard` (about 80 MB) | Updates, or a first install on a board whose runtime environment is already prepared | [Release asset](https://github.com/LuwuDynamics/xgoduck_runtime_arduino/releases/latest/download/xgoduck-ai-unoq.ard). Install with App Lab 0.11+, or over SSH with `arduino-app-cli app install`. The App CLI and daemon on the board must be 0.14+. |
+| App Lab source ZIP (about 35 MB) | Boards that cannot install the `.ard`, or when you need to edit the source | [Current ZIP link](https://github.com/LuwuDynamics/xgoduck_runtime_arduino/raw/ai-chat-audio-video-tof/packages/xgoduck_ai.zip). After importing it into App Lab, prepare the dependencies on the board and compile the STM32 firmware. |
+
+The full package contains the dependencies missing from the reference image, the ARM64 Docker images, the Python environment, the STM32 firmware and the upload tools. The script configures the 2 Mbps Router, enables start on boot and starts the App. Once the package is on the board, installation works on the local network alone. Account binding and cloud voice need Internet access. After importing the `.ard` or the source ZIP, configure and start the App as in step 4 of the README.
+
+The full package does not reflash the system. It always installs to the `app_root` set in `install.sh`; unzipping it somewhere else does not change the install target. For 0.3.7 the target is `/var/lib/arduino-app-cli/releases/xgoduck-ai-0-3-7-unoq`. An existing target directory is reused only when its `.xgoduck-full-install.sha256` exactly matches the SHA-256 of the `.ard` inside the current package. An `.ard` installed on its own has no such receipt, and repackaging the same version also changes the checksum. On a conflict, keep the installation you have verified works. If you really need to reinstall, first save the data you want to keep and stop the App and related services, then deal with the old directory. Do not fake the receipt or overwrite the original directory. [Full install guide (Chinese and English)](full-install.txt)
+
+## Updating and rolling back
+
+1. Support Duck and unload the servos. Stop the old App, note the default App and its install directory, and back up the old App and its `data/`. Install the new `.ard` or source ZIP into a different directory.
+2. With both the old and new Apps stopped, migrate this Duck's persistent data: `data/imu-calibration.json`, the servo center records, `data/voice_config.json`, `data/voice-state/` and the gamepad mapping. Keep file permissions and ownership. Skip `.cache/`, `data/native/` and runtime sockets. For legacy software zero offsets, follow the hardware-center migration notes. [Calibration migration](ai-chat-en.md#historical-software-zero-migration-02310232-not-for-0233)
+3. Configure and start the App in the new directory as in step 4 of the README. In the current development version the Router and STM32 use the reliable protocol: they handshake at 115200 and then negotiate up to 2 Mbaud. To roll back to an older version that uses a fixed 2M link, stop the new App, restore hardware support and the boot default App from the old directory, run `sudo bash tools/router-2m.sh` from the old directory, then start the old App. [Configure the board and start the App](../README.md#4-configure-the-board-and-start-the-app)
+
+If you use the full package and want to bring your old settings back, note that the installer starts the new App automatically. When installation finishes, first run `arduino-app-cli app stop <new directory>`, then `sudo systemctl stop xgoduck-ai-hardware.service`. Migrate the data using the file list above, keeping permissions, ownership and the newly generated `data/native/`. After checking, run `sudo systemctl start xgoduck-ai-hardware.service` and then `arduino-app-cli app start --no-prepare <new directory>`, and verify.
+
+## Installation acceptance
+
+After the first start and dependency preparation finish, keep the servos unloaded and run `sudo systemctl reboot` once. Reconnect over Wi-Fi SSH and wait for the web page and API to be ready. Confirm that the boot ID has changed, the default App started automatically and `/api/version` is correct; existing settings and calibration should be kept. Check the MCU, servos, IMU and optional ToF against your actual wiring.
+
+On a first start with no bound account, no USB audio device or no Internet access, voice does not need to be online; record those settings as pending. Crashes of the voice process or dependency errors still need fixing. Accept the voice cloud connection and audio readiness only when the account is bound, the audio devices are present and the Internet is reachable. The normal reboot check does not require going offline; an offline cold boot can be tested separately once configuration is complete.
+
+## Release files
+
+All three packages are built from the same source version. The source ZIP stays at `packages/xgoduck_ai.zip`, with its `.sha256` updated alongside it. Build the versioned `.ard` on the UNO Q with `python3 tools/package-ai-app.py --release`, so each version gets its own install directory. Build the full package from the same version's `.ard`, so that the scripts, install directory and manifest inside it match the new version. [Building and restoring the precompiled package](ai-chat-en.md#precompiled-uno-q-release)
+
+Stage this version's `.ard`, install scripts, instructions, runtime images, upload tools and `debs/` in a dedicated directory. Keep one factory `/var/lib/dpkg/status` for each target image. Prepare the dependencies in a Debian 13 ARM64 build environment with an updated APT index, then generate the final ZIP with Python 3.9+.
+
+```bash
+bash tools/prepare-full-debs.sh build/full/debs baselines/*.status
+python3 tools/package-ai-app.py --full-bundle build/full
+```
+
+The build repository keeps a [list of required packages](../tools/full-bundle-packages.txt) alongside the source, including `python3-dbus`, `socat` (used by the Router), `v4l-utils` and its matching `libv4l2rds0t64`. The prepare script keeps the versions already chosen in the staging directory, downloads missing packages from Debian, resolves dependencies against each image's status file and rebuilds `debs/Packages`. The final packaging command checks the list, the index and the size and SHA-256 of every deb, and only writes `dist/xgoduck-ai-unoq-full.zip` and its `.sha256` when all checks pass; the `SHA256SUMS` inside the package is regenerated too.
+
+Before releasing, verify offline dependency installation separately for each target system, using its factory package list and the repository inside the full package.
+
+After building, name the outer Release assets `xgoduck-ai-unoq.ard` and `xgoduck-ai-unoq-full.zip`. Generate a `.sha256` for each of these final file names, upload them together and mark the release as latest. Use the fixed asset names only for publishing; the `.ard`'s internal directory still carries the version number. Older versions are available from the matching tags on [GitHub Releases](https://github.com/LuwuDynamics/xgoduck_runtime_arduino/releases).
+
+When only documentation changes and the version number stays the same, the docs inside the source ZIP and the `.ard`, and `build-manifest.json`, still need to be synced, and the new `.ard` must go into the full package. Keep the outer `INSTALL.txt` of the full package identical to `docs/full-install.txt` in this repository, and update `SHA256SUMS` inside the package and the checksum files of all three artifacts. Keep the old checksums that correspond to the original real-robot test, and state whether the new archive was reinstalled on real hardware; a docs-only repack must not be described as having passed a real-robot reinstall.
