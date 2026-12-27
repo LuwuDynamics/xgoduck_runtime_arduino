@@ -5,18 +5,18 @@
 ### 中文
 
 - 更新行走、起身和轮滑模型，新增倒立和轮滑起身。
-- 新增 XGO-BD 机型和对应标定流程。
-- 默认姿态改为软启动，修复串口重连卡死。
+- 新增芯片级陀螺仪灵敏度修正，**建议重新标定 IMU。**
+- 新增 XGO-BD 机型、配套标定和语音延迟诊断。
+- 默认姿态软启动，IMU 自动恢复，修复串口死锁。
 - 手柄可自动重连并接管，蓝牙配网广播常开。
-- 新增语音延迟诊断和 IMU 自动恢复。
 
 ### English
 
 - Updated walking, get-up and skating models. Added headstands and recovery on skates.
-- Added XGO-BD support and calibration.
-- Default pose soft start. Fixed serial hangs.
-- Gamepads reconnect. Bluetooth setup stays on.
-- Voice latency diagnostics and IMU recovery.
+- Added on-chip gyro sensitivity correction. **We recommend recalibrating the IMU after upgrading.**
+- Added XGO-BD support, calibration and voice latency diagnostics.
+- Added default pose soft start and IMU recovery. Fixed a serial deadlock.
+- Gamepads can reconnect and take control. Bluetooth setup stays on.
 
 ## 0.3.10 · 2026-12-08
 
