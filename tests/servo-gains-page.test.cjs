@@ -359,7 +359,7 @@ test('Control checks gains after all 15 are online and reports missing IMU calib
   assert.match(await page.locator('#gain-check-text').innerText(),/ID 22 \(7 \/ 9\)/);
   assert.equal(await page.locator('#gain-check-warning a').getAttribute('href'),'/servo.html');
   assert.match(await page.locator('#imu-check-text').innerText(),/尚未保存标定/);
-  assert.equal(await page.locator('#imu-check-warning a').getAttribute('href'),'/calibrate.html');
+  assert.equal(await page.locator('#imu-check-warning a').getAttribute('href'),'/calibrate.html#imu-panel');
   assert.equal(state.calls.filter(call=>call.path==='/api/servo/gain-check').length,1);
   assert.ok(state.calls.every(call=>call.path!=='/api/imu-calibration'&&call.path!=='/api/servo'));
 });
@@ -417,7 +417,7 @@ test('Control warns about low current thresholds with only some servos online',a
   state.enabled=false;
   const warning=page.locator('#overcurrent-check-warning');
   await warning.waitFor();
-  assert.match(await warning.innerText(),/ID 10 \(1\.001 A\)、ID 31 \(1\.5015 A\)。建议设为 2 A/);
+  assert.match(await warning.innerText(),/ID 10 \(1\.001 A\)、ID 31 \(1\.5015 A\) 的过流保护阈值低于建议值 2 A。/);
   assert.doesNotMatch(await warning.innerText(),/ID 32/);
   assert.equal(await warning.locator('a').getAttribute('href'),'/servo.html#servo-protection');
   assert.equal(requested().length,1);
