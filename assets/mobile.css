@@ -140,6 +140,7 @@ button:focus-visible, a:focus-visible {outline: 2px solid var(--mint); outline-o
 .fullscreen-button {display: flex; align-items: center; gap: 6px}
 .fullscreen-button > span:first-child {font-size: 20px; line-height: 1}
 .fullscreen-button[aria-pressed=true], .control-group button[aria-pressed=true] {border-color: var(--mint); color: var(--mint)}
+#flipCamera[aria-checked=true] {border-color: var(--mint); background: #17382e; color: #cff5e0}
 .device-controls {flex-basis: 100%; flex-wrap: wrap; gap: 6px 10px}
 .device-controls #deviceOptions {flex-wrap: wrap; gap: 6px 12px}
 .control-group {flex-wrap: wrap}
@@ -452,7 +453,7 @@ iframe {width: 100%; min-height: 0; flex: 1; border: 0; background: #0b121a}
   .compact-cockpit .tof-shortcut strong {margin-inline-start: 2px}
 }
 .compact-cockpit [data-hud-choice=sticks] small:not(.compact-only) {display: none}
-.compact-cockpit[data-hud=sticks] .top :is(.brand, #padLink, #padControl, #openBinding, #batteryVoltage, #settings, #language, #openDepth, #openDeviceTools, #fullLabel) {display: none}
+.compact-cockpit[data-hud=sticks] .top :is(.brand, #padLink, #padControl, #openProfile, #openBinding, #batteryVoltage, #settings, #language, #openDepth, #openDeviceTools, #fullLabel) {display: none}
 .compact-cockpit[data-hud=sticks] .status-row {order: 0; flex: 1 0 auto}
 .compact-cockpit[data-hud=sticks] .top-actions {order: 1; margin: 0}
 .compact-cockpit[data-hud=sticks] .device-controls {order: 2; flex-basis: auto; gap: 5px}
@@ -461,3 +462,42 @@ iframe {width: 100%; min-height: 0; flex: 1; border: 0; background: #0b121a}
 .compact-cockpit[data-hud=sticks] .camera-controls[data-state=running] #startCamera,
 .compact-cockpit[data-hud=sticks] .camera-controls[data-state=ready] #stopCamera {display: none}
 .compact-cockpit[data-hud=sticks] .flight-actions {justify-content: center}
+.cod-banner {
+  flex: 1 0 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border: 1px solid #8a6a2a;
+  border-radius: 10px;
+  background: #3a2a12eb;
+  color: #f7dca5;
+  font-size: 12px;
+  line-height: 1.4;
+}
+.cod-banner[hidden] {display: none}
+.cod-banner span {flex: 1; min-width: 0}
+.cod-banner a {
+  flex: 0 0 auto;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: var(--mint);
+  color: #0b171c;
+  font-weight: 700;
+  text-decoration: none;
+  white-space: nowrap;
+}
+.cod-banner a:hover, .cod-banner a:focus-visible {text-decoration: underline}
+.cod-banner-close {
+  flex: 0 0 auto;
+  min-width: 26px;
+  min-height: 26px;
+  padding: 0 6px;
+  border: 1px solid #8a6a2a;
+  border-radius: 999px;
+  background: transparent;
+  color: #f7dca5;
+  font-size: 15px;
+  line-height: 1;
+}
+.compact-cockpit[data-hud=sticks] .cod-banner {display: none}

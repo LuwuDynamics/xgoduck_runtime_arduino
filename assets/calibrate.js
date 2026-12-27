@@ -1,11 +1,24 @@
 const $=id=>document.getElementById(id);
 const MOTOR_IDS=[10,11,12,13,14,20,21,22,23,24,30,31,32,33,34];
+const SINGLE_ZONE_ORDER=['left','right','head'];
 const MOTOR_COUNT=MOTOR_IDS.length, ALL_MASK=(1<<MOTOR_COUNT)-1;
 const UNIFIED_PHOTOS=[[983,770],[620,743],[690,661],[599,669]];
 
 const strings={
   en:{
-    docTitle:'Calibration · XGO Duck',title:'Calibration',
+    docTitle:'Calibration · XGO-Duck',docTitleBd:'Calibration · XGO-BD',title:'Calibration',
+    bdOverviewTitle:'XGO-BD calibration',
+    bdOverviewSequence:'Single-servo calibration (15 servos) → IMU → Default pose check',
+    bdUnloaded:'All servos are unloaded. Calibrate all 15 servos below one by one, then calibrate the IMU.',
+    bdSingleIntro:'XGO-BD uses a different shell geometry from XGO-Duck, so sitting unified calibration does not apply. Use single-servo calibration below to set the center of all 15 servos:',
+    bdSingleSteps:[
+      'Confirm all servos are unloaded (click Unload all if any servo is holding) and support XGO-BD.',
+      'Select each of the 15 servos in order (recommended: Left leg 10–14 → Right leg 20–24 → Head & mouth 30–34).',
+      'Use the reference photo and diagram to position the selected joint along the green dashed guide, then click Set center. The calibrated servo stays held so you can move directly to the next servo.',
+      'After all 15 servos are centered, click Unload all, then complete 02 IMU calibration and 03 Check the default pose below.'
+    ],
+    bdSingleWarning:'Always confirm servos are unloaded before positioning joints by hand. Keep wires clear of joint hinges to avoid pinching.',
+    singleProgress:'Calibrated in this session: {done} / {total}',
     imuTitle:'IMU calibration',imuStart:'Calibrate IMU',
     imuInstructions:'Unload the servos and support Duck with the board upright, the battery connector pointing up and the board’s bottom edge against a level table. Keep Duck still until calibration finishes.',
     imuPhotoCaption:'IMU placement reference',
@@ -14,8 +27,11 @@ const strings={
     imuNoFeedback:'Waiting for live IMU feedback. Keep the board still and check the IMU connection if the wait continues.',imuReady:'Ready to calibrate.',
     imuEnterFirst:'Click Unload all to enter calibration.',imuUnloadFirst:'Unload all servos before calibrating the IMU.',
     imuWaitForServo:'Wait for the current servo operation to finish.',
-    imuStarting:'Starting IMU calibration…',imuSampling:'Hold still. Sampling {percent}%.',
+    imuStarting:'Starting IMU calibration…',imuCod:'Calibrating gyroscope sensitivity (COD)… Keep the board still.',
+    imuSampling:'Hold still. Sampling {percent}%.',
     imuSettling:'Hold still. Sampling will start shortly.',
+    imuCodNeeded:'Gyroscope sensitivity calibration (COD) is recommended. Click Calibrate IMU to update.',
+    imuCodBoardChanged:'A new board or IMU was detected. Click Calibrate IMU to recalibrate.',
     imuRetry:'Readings fluctuated. Automatic retry {retry}/{max_retries}.',
     imuExhausted:'No stable readings after {retries} automatic retries. Support the board and try again.',
     imuSaved:'IMU calibration saved.',imuCancelled:'IMU calibration cancelled.',imuFailed:'IMU calibration failed.',
@@ -46,7 +62,7 @@ const strings={
     singleTitle:'Single-servo calibration',singleSelect:'Servo',
     singleIntro:'Support Duck. Find the selected servo in the photo and position its unloaded joint by hand to match the diagram. After setting its center, you can move on to the next unloaded joint.',
     singleLegend:'Orange marks the joint. Align it with the green dashed line. Red shows a misaligned position.',
-    singleLoading:'Loading the calibration guide…',singleUnavailable:'The guide could not load. Close and reopen Single-servo calibration to retry.',
+    singleLoading:'Loading the calibration guide…',singleUnavailable:'The guide could not load. Close and reopen Single-servo calibration to retry.',singleUnavailableBd:'The guide could not load. Reload this page to retry.',
     singlePose:'ID {id} · Center position',singleStart:'Set center for ID {id}',
     unifiedPose:'Set the servo centers',photoNumber:'Photo {number}',
     unifiedPoseWarning:'Unload the servos before moving the joints by hand. Keep wires clear of the gaps between the legs and body.',
@@ -72,9 +88,10 @@ const strings={
     finishText:'After calibrating the IMU and all 15 servos, put Duck on a level surface and support it. Click Default pose to enable the servos and compare its stance with the photo.',
     finishMismatch:'If the pose differs from the photo, support Duck and click Unload all.',
     finishRecheckCenters:'Recheck the servo centers',
-    finishCheckInstallation:'If the centers are correct, a servo may be installed at the wrong joint.',
-    finishOpenServoSetup:'Open Servo setup',
-    finishJogCheck:', select an ID on the 3D model, and click Start test. Move the slider slightly and check that the moving joint matches the highlighted one. When done, click Stop and unload.',
+    finishFaqPrefix:'If the centers are correct and the pose is still off, see the',
+    finishFaqLink:'FAQ (Wiki) ↗',
+    finishFaqSuffix:' for troubleshooting.',
+    finishFaqUrl:'https://wiki.xgorobot.com/kb/the-xgo-series-robot/duck-troubleshooting?model=duck',
     poseStart:'Default pose',posePhoto:'Default pose reference photo',
     posePhotoCaption:'Default pose · roller feet on the left, standard feet on the right',
     poseWaiting:'Waiting for feedback…',poseNeedUnload:'Unload the servos before testing the default pose.',
@@ -93,7 +110,19 @@ const strings={
     sessionChanged:'Calibration was closed or changed. Enter again before setting a center.'
   },
   zh:{
-    docTitle:'标定 · XGO Duck',title:'舵机与 IMU 标定',
+    docTitle:'标定 · XGO-Duck',docTitleBd:'标定 · XGO-BD',title:'舵机与 IMU 标定',
+    bdOverviewTitle:'XGO-BD 标定',
+    bdOverviewSequence:'单舵机标定（15 个舵机） → IMU → 检查默认姿势',
+    bdUnloaded:'所有舵机已卸力。请按下方单舵机标定步骤校准 15 个舵机，再标定 IMU。',
+    bdSingleIntro:'XGO-BD 的外壳结构与 XGO-Duck 坐姿靠位不同，不适用坐姿统一标定。请使用下方单舵机标定依次校准全部 15 个舵机的中位：',
+    bdSingleSteps:[
+      '确认所有舵机已卸力并扶稳 XGO-BD（若需重调已上力的关节，先点「全部卸力」）。',
+      '在下方列表中依次选择全部 15 个舵机（建议顺序：左腿 10–14 → 右腿 20–24 → 头颈与嘴部 30–34）。',
+      '对照实拍位置图和中位图例，手动将所选关节摆到绿色虚线对齐的中位，再点击「设置 XX 号舵机中位」；标定后该舵机会保持在中位，可直接选下一个继续。',
+      '全部 15 个舵机标定完成后，先点一次「全部卸力」，再继续下方的「02 IMU 标定」和「03 检查默认姿势」。'
+    ],
+    bdSingleWarning:'手动摆位前先确认舵机已卸力；拨开关节周围线束，避免夹线或拉扯。',
+    singleProgress:'本次已标定 {done} / {total}',
     imuTitle:'IMU 标定',imuStart:'标定 IMU',
     imuInstructions:'先卸力，再扶稳小鸭，让板子竖直、电池接口朝上、下边缘贴在水平桌面上。点「标定 IMU」后，保持静止直到标定结束。',
     imuPhotoCaption:'IMU 摆放参考',
@@ -102,8 +131,11 @@ const strings={
     imuNoFeedback:'正在等待 IMU 的实时反馈，请保持板子静止。若持续等待，请检查 IMU 连接。',imuReady:'可以开始标定。',
     imuEnterFirst:'请先点「全部卸力」进入标定。',imuUnloadFirst:'请先点「全部卸力」，再标定 IMU。',
     imuWaitForServo:'请等待当前舵机操作完成。',
-    imuStarting:'正在启动 IMU 标定…',imuSampling:'请保持静止，已采样 {percent}%。',
+    imuStarting:'正在启动 IMU 标定…',imuCod:'正在校准陀螺仪灵敏度（COD）…请保持板子静止。',
+    imuSampling:'请保持静止，已采样 {percent}%。',
     imuSettling:'请保持静止，即将开始采样。',
+    imuCodNeeded:'尚未完成新版陀螺仪精度校准（COD），请点击「标定 IMU」重新标定一次。',
+    imuCodBoardChanged:'检测到更换了主板或 IMU，请点击「标定 IMU」重新标定。',
     imuRetry:'读数有波动，正在自动重试（{retry}/{max_retries}）。',
     imuExhausted:'自动重试 {retries} 次仍未得到稳定读数。请扶稳主板后再试。',
     imuSaved:'IMU 标定已保存。',imuCancelled:'IMU 标定已取消。',imuFailed:'IMU 标定失败。',
@@ -132,7 +164,7 @@ const strings={
     singleTitle:'单舵机标定',singleSelect:'选择舵机',
     singleIntro:'扶稳小鸭，在实拍图上找到所选舵机，将这个已卸力的关节手动摆到图示中位。标定后可直接选择下一个已卸力的关节。',
     singleLegend:'橙黄色标出要调整的关节，绿色虚线是对齐位置，红色示意偏离中位的姿势。',
-    singleLoading:'正在加载标定图例…',singleUnavailable:'标定图例加载失败，请收起后重新展开。',
+    singleLoading:'正在加载标定图例…',singleUnavailable:'标定图例加载失败，请收起后重新展开。',singleUnavailableBd:'标定图例加载失败，请刷新页面重试。',
     singlePose:'ID {id} · 中位图例',singleStart:'设置 {id} 号舵机中位',
     unifiedPose:'舵机中位标定',photoNumber:'图 {number}',
     unifiedPoseWarning:'手动摆位前先确认舵机已卸力。拨开线束，以免被腿和躯干夹住。',
@@ -158,9 +190,10 @@ const strings={
     finishText:'完成 IMU 和 15 个舵机的标定后，把小鸭放到平坦处并扶稳。点击「默认姿势」让舵机上力，再从侧面对照实拍。',
     finishMismatch:'如果姿势和实拍不一致，先扶稳小鸭并点「全部卸力」。',
     finishRecheckCenters:'复查舵机的中位标定',
-    finishCheckInstallation:'如果标定位置正确，可能是舵机装错了位置。',
-    finishOpenServoSetup:'打开舵机设置',
-    finishJogCheck:'，在 3D 图上选中舵机，点击「开始测试」。轻拖滑条，确认实际微动的关节和图中高亮的位置一致。测完点「停止并卸力」。',
+    finishFaqPrefix:'如果标定位置正确，姿势仍有异常，请参考',
+    finishFaqLink:'常见问题（Wiki）↗',
+    finishFaqSuffix:' 排查。',
+    finishFaqUrl:'https://wiki.xgorobot.com/xgo/kb/xgo-duck/duck-troubleshooting',
     poseStart:'默认姿势',posePhoto:'默认姿势实拍',
     posePhotoCaption:'默认姿势实拍 · 左为轮脚，右为普通脚掌',
     poseWaiting:'等待反馈…',poseNeedUnload:'请先卸力，再测试默认姿势。',
@@ -285,46 +318,101 @@ function renderSinglePictures(){
 }
 function renderSingleGuide(){
   if($('single-panel').hidden)return;
-  renderStatus('single-loading',guide?'':t(guideLoading?'singleLoading':'singleUnavailable'));
+  renderStatus('single-loading',guide?'':t(guideLoading?'singleLoading':isBdProfile()?'singleUnavailableBd':'singleUnavailable'));
   $('single-guide').hidden=!guide;
   if(!guide)return;
   $('single-id').replaceChildren(...guide.zones.map(zone=>h('optgroup',{label:zone.title[language]},
-    zone.ids.map(id=>h('option',{value:id,text:'ID '+id+' · '+zone.title[language]+' · '+guide.joints[id].name[language]})))));
+    zone.ids.map(id=>{
+      const doneMark=isBdProfile()&&isServoCalibrated(id)?'✓ ':'';
+      return h('option',{value:id,text:doneMark+'ID '+id+' · '+zone.title[language]+' · '+guide.joints[id].name[language]});
+    }))));
   $('single-id').value=String(selectedId);
   renderSinglePictures();
 }
+async function ensureSingleGuideLoaded(){
+  if(guide||guideLoading)return;
+  guideLoading=true;
+  renderSingleGuide();
+  try{
+    const data=await readJSON('calibrate-joints.json');
+    const zoneIds={head:MOTOR_IDS.slice(10),left:MOTOR_IDS.slice(0,5),right:MOTOR_IDS.slice(5,10)};
+    if(!Array.isArray(data.zones)||data.zones.length!==3||
+        !Object.entries(zoneIds).every(([key,ids])=>data.zones.some(zone=>zone.key===key&&
+          ids.join()===zone.ids?.join()&&data.photos?.[zone.photo]?.src&&zone.title?.en&&zone.title?.zh&&zone.note?.en&&zone.note?.zh))||
+        !MOTOR_IDS.every(id=>{const j=data.joints?.[id];return j?.image&&j.name?.en&&j.name?.zh&&j.pose?.en&&j.pose?.zh;})){
+      throw new Error('Invalid calibration guide');
+    }
+    data.zones=SINGLE_ZONE_ORDER.map(key=>data.zones.find(zone=>zone.key===key));
+    guide=data;
+  }catch{guide=null;}
+  finally{guideLoading=false;}
+  renderSingleGuide();
+  refresh();
+}
 async function toggleSingleGuide(){
+  if(isBdProfile())return;
   const panel=$('single-panel');
   panel.hidden=!panel.hidden;
+  userOpenedSingle=!panel.hidden;
   $('single-toggle').setAttribute('aria-expanded',String(!panel.hidden));
   if(panel.hidden)return;
   $('single-title').focus({preventScroll:true});
   panel.scrollIntoView({block:'start'});
-  if(!guide&&!guideLoading){
-    guideLoading=true;
-    renderSingleGuide();
-    try{
-      const data=await readJSON('calibrate-joints.json');
-      const zoneIds={head:MOTOR_IDS.slice(10),left:MOTOR_IDS.slice(0,5),right:MOTOR_IDS.slice(5,10)};
-      if(!Array.isArray(data.zones)||data.zones.length!==3||
-          !Object.entries(zoneIds).every(([key,ids])=>data.zones.some(zone=>zone.key===key&&
-            ids.join()===zone.ids?.join()&&data.photos?.[zone.photo]?.src&&zone.title?.en&&zone.title?.zh&&zone.note?.en&&zone.note?.zh))||
-          !MOTOR_IDS.every(id=>{const j=data.joints?.[id];return j?.image&&j.name?.en&&j.name?.zh&&j.pose?.en&&j.pose?.zh;})){
-        throw new Error('Invalid calibration guide');
-      }
-      guide=data;
-    }catch{guide=null;}
-    finally{guideLoading=false;}
+  await ensureSingleGuideLoaded();
+}
+
+let currentProfile=window.DuckProfile?.current||'duck';
+let userOpenedSingle=false, userSelectedJoint=false;
+const isBdProfile=()=>currentProfile==='bd';
+
+function applyProfileLayout(){
+  const bd=isBdProfile();
+  $('unified-panel').hidden=bd;
+  $('neck-panel').hidden=bd;
+  $('finish-single-row').hidden=bd;
+  $('single-bd-guide').hidden=!bd;
+  $('single-intro').hidden=bd;
+  const singleStep=$('single-step');
+  singleStep.hidden=!bd;
+  singleStep.classList.toggle('cal-step',bd);
+  $('single-progress').hidden=!bd;
+  $('imu-step').textContent=bd?'02':'03';
+  $('finish-step').textContent=bd?'03':'04';
+  $('finish-recheck-link').setAttribute('href',bd?'#single-title':'#main-joints-title');
+  $('overview-title').textContent=t(bd?'bdOverviewTitle':'unifiedTitle');
+  $('overview-sequence').textContent=t(bd?'bdOverviewSequence':'unifiedSequence');
+  if(bd){
+    $('imu-panel').before($('single-panel'));
+    $('single-panel').hidden=false;
+    $('single-bd-intro').textContent=t('bdSingleIntro');
+    $('single-bd-steps').replaceChildren(...list('bdSingleSteps').map(step=>h('li',{text:step})));
+    $('single-bd-warning').textContent=t('bdSingleWarning');
+    void ensureSingleGuideLoaded();
+  }else{
+    $('finish').after($('single-panel'));
+    $('single-panel').hidden=!userOpenedSingle;
+    $('single-toggle').setAttribute('aria-expanded',String(userOpenedSingle));
   }
-  renderSingleGuide();
-  refresh();
+}
+
+function setProfile(next){
+  const normalized=next==='bd'?'bd':'duck';
+  if(normalized===currentProfile)return;
+  currentProfile=normalized;
+  if(note.key==='unloaded'||note.key==='bdUnloaded')note={key:isBdProfile()?'bdUnloaded':'unloaded'};
+  renderAll();
 }
 
 let note={key:'entering'}, statusBusy=false, active=false, fresh=false, epoch=0;
 let robotStatus=null, presentMask=0, held=Array(MOTOR_COUNT).fill(false);
+const sessionCalibrated=new Set();
+const isServoCalibrated=id=>{
+  const idx=MOTOR_IDS.indexOf(id);
+  return sessionCalibrated.has(id)||(idx>=0&&Boolean(held[idx]));
+};
 let sessionBusy=false, enterRequest=null, unifiedBusy=false;
 let unifiedNotice=null, jointNotice=null, centeringId=null;
-let guide=null, guideLoading=false, selectedId=30;
+let guide=null, guideLoading=false, selectedId=10;
 let imuState=null, imuRequest=null, imuError=null;
 let poseRequest=null, posePreview=false, poseNotice=null;
 
@@ -390,14 +478,14 @@ function refreshImu(){
   const sampling=fresh&&Boolean(imuState?.active);
   $('imu-start').disabled=Boolean(blocked)||imuBusy();
   $('imu-unload').hidden=blocked!=='imuUnloadFirst'&&blocked!=='imuEnterFirst';
-  const settling=imuState?.phase==='settling';
+  const settling=imuState?.phase==='settling'||imuState?.phase==='cod';
   $('imu-progress').hidden=!sampling||settling;
   $('imu-progress').value=imuState?.progress??0;
 
   let message=t(blocked||'imuReady'), tone='';
   if(imuRequest)message=t('imuStarting');
   else if(sampling){
-    message=settling?t('imuSettling'):t('imuSampling',{percent:Math.round($('imu-progress').value*100)});
+    message=imuState?.phase==='cod'?t('imuCod'):settling?t('imuSettling'):t('imuSampling',{percent:Math.round($('imu-progress').value*100)});
     if(imuState.retry)message=t('imuRetry',imuState)+' '+message;
   }
   else if(fresh&&imuState?.state==='cancelled')message=t('imuCancelled');
@@ -407,8 +495,12 @@ function refreshImu(){
     if(!imuError&&imuState.calibrated)message+=' '+t('imuPreviousKept');
     tone='error';
   }else if(!blocked&&imuState?.calibrated){
-    message=t('imuSaved');
-    tone='saved';
+    if(imuState.cod_needed){
+      message=t(imuState.cod_reason==='board_changed'?'imuCodBoardChanged':'imuCodNeeded');
+    }else{
+      message=t('imuSaved');
+      tone='saved';
+    }
   }
   renderStatus('imu-status',message,tone);
 }
@@ -442,6 +534,18 @@ function refresh(){
   if(guide&&!$('single-panel').hidden){
     refreshJoint('single',selectedId);
     $('single-id').disabled=centeringId!==null;
+    if(isBdProfile()){
+      const doneCount=MOTOR_IDS.filter(isServoCalibrated).length;
+      const progressText=t('singleProgress',{done:doneCount,total:MOTOR_COUNT});
+      if($('single-progress').textContent!==progressText)$('single-progress').textContent=progressText;
+      for(const option of $('single-id').options){
+        const id=Number(option.value);
+        const zone=guide.zones.find(g=>g.ids.includes(id));
+        if(!zone)continue;
+        const nextLabel=(isServoCalibrated(id)?'✓ ':'')+'ID '+id+' · '+zone.title[language]+' · '+guide.joints[id].name[language];
+        if(option.textContent!==nextLabel)option.textContent=nextLabel;
+      }
+    }
   }
   refreshPose();
   const blocked=unifiedBlockReason();
@@ -456,15 +560,17 @@ function refresh(){
   document.querySelectorAll('[data-action=unload]').forEach(btn=>{btn.disabled=calibrationBusy();});
 }
 function renderAll(){
-  document.title=t('docTitle');
+  document.title=t(isBdProfile()?'docTitleBd':'docTitle');
   $('title').textContent=t('title');
   document.querySelectorAll('[data-label]').forEach(el=>{el.textContent=t(el.dataset.label);});
   $('imu-photo')?.setAttribute('alt',t('imuPhotoAlt'));
   $('imu-photo-button')?.setAttribute('aria-label',t('pictureOpen')+' · '+t('imuPhotoCaption'));
   $('neck-photo').alt=t('neckPhoto');
   $('default-pose-photo').alt=t('posePhoto');
+  $('finish-faq-link')?.setAttribute('href',t('finishFaqUrl'));
   $('picture-close').textContent=t('pictureClose');
   $('picture-dialog').setAttribute('aria-label',t('pictureOpen'));
+  applyProfileLayout();
   renderUnified();
   renderSingleGuide();
   renderMessage();
@@ -498,6 +604,7 @@ async function calibrateJoint(id){
     if(revision!==epoch||!active)return;
     if(result.ok!==true||result.index!==index||result.id!==id)throw new Error(t('invalidReply'));
     held[index]=true;
+    sessionCalibrated.add(id);
     setNote('centerWritten',{id});
   }catch(error){if(revision===epoch)jointNotice={id,error};}
   finally{if(revision===epoch)epoch++;centeringId=null;refresh();}
@@ -587,6 +694,7 @@ $('complete-calibration').onclick=calibrateUnified;
 $('neck-start').onclick=()=>calibrateJoint(30);
 $('single-toggle').onclick=toggleSingleGuide;
 $('single-id').onchange=()=>{
+  userSelectedJoint=true;
   selectedId=Number($('single-id').value);
   renderSinglePictures();
   refresh();
@@ -599,6 +707,13 @@ $('language').addEventListener('click',updateLanguage);
 $('picture-close').onclick=()=>{$('picture-dialog').close();};
 $('picture-dialog').onclick=event=>{if(event.target===$('picture-dialog'))$('picture-dialog').close();};
 window.addEventListener('languagechange',updateLanguage);
+window.addEventListener('duck-profilesync',e=>setProfile(e.detail?.id||window.DuckProfile?.current));
+window.addEventListener('duck-profilechange',e=>setProfile(e.detail?.id||window.DuckProfile?.current));
+window.DuckCalibrationProfileHook={
+  canSwitch:()=>!calibrationBusy(),
+  beforeSwitch:async()=>{if(active||posePreview||sessionBusy)await exit();},
+  afterSwitch:async()=>{if(!document.hidden)await enter();}
+};
 window.addEventListener('pagehide',()=>navigator.sendBeacon('/api/cal/exit',new Blob(['{}'],{type:'application/json'})));
 document.addEventListener('visibilitychange',()=>{if(document.hidden&&(active||sessionBusy||posePreview))exit();});
 
@@ -615,6 +730,8 @@ setInterval(async()=>{
     }else if(active)await post('cal/heartbeat').catch(()=>{});
     const s=await readJSON('/api/status');
     if(revision!==epoch||sessionBusy)return;
+    window.DuckProfile?.syncFromStatus(s);
+    if(s.robot_profile?.id)setProfile(s.robot_profile.id);
     const wasActive=active;
     robotStatus=s;
     active=s.mode==='calibrate';
@@ -623,9 +740,10 @@ setInterval(async()=>{
     }
     presentMask=s.raw_mask||0;
     held=s.cal_done||Array(MOTOR_COUNT).fill(false);
+    held.forEach((v,i)=>{if(v)sessionCalibrated.add(MOTOR_IDS[i]);});
     imuState=s.imu_calibration||null;
     fresh=true;
-    if(note.key==='entering'&&feedbackReady()&&active&&s.mcu_calibrating&&!calibrationHolding())setNote('unloaded');
+    if(note.key==='entering'&&feedbackReady()&&active&&s.mcu_calibrating&&!calibrationHolding())setNote(isBdProfile()?'bdUnloaded':'unloaded');
     if(note.key==='connectionLost')setNote('feedbackRestored');
     if(wasActive&&!active&&!unifiedBusy)setNote('closed');
     if(posePreview&&(poseEnded||s.mode!=='hold')){

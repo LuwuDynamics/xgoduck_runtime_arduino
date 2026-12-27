@@ -15,7 +15,7 @@ DEFAULTS = dict(enabled=True, language='cn', enable_wakeword=True, enable_aec=Tr
                 volume=60, enable_camera=True, ota_url='', camera_device=None, remote_motion_enabled=False,
                 cloud_region=None, input_auto_gain=None, input_gain_db=0, output_gain_db=0,
                 tts_mouth_enabled=True, input_channel_mode='auto', input_sample_rate=None,
-                aec_output_headroom_db=12)
+                aec_output_headroom_db=12, camera_flip=None)
 
 
 def wake_profile(config):
@@ -31,7 +31,9 @@ def wake_profile(config):
     profile = dict(shared_capture=True, model_path=str(WAKE_MODELS / model),
                    threshold=.50, input_scale=1., stride_duration=.08, cooldown_sec=2.)
     if model == 'xiaoya.onnx':
-        profile['playback_threshold'] = .50
+        # Raise speaking-only wake-interrupt threshold above self-TTS "小鸭" leakage (~0.52)
+        # while keeping idle wake threshold at 0.50.
+        profile['playback_threshold'] = .63
     return phrase, profile
 
 
@@ -70,6 +72,8 @@ class VoiceConfig:
                 raise ValueError('cloud_region must be cn/global (or null before setup)')
             if key == 'input_auto_gain' and value is not None and not isinstance(value, bool):
                 raise ValueError('input_auto_gain must be boolean or null')
+            if key == 'camera_flip' and value is not None and not isinstance(value, bool):
+                raise ValueError('camera_flip must be boolean or null')
             if key in ('input_gain_db', 'output_gain_db') and (isinstance(value, bool) or not isinstance(value, (int, float))
                     or not 0 <= value <= 12):
                 raise ValueError(key + ' must be 0–12 dB')

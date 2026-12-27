@@ -1,11 +1,19 @@
 <!doctype html>
 <html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title data-zh="XGO Duck 控制台">XGO Duck</title><link rel="icon" type="image/png" href="/xgo-favicon.png"><link rel="stylesheet" href="style.css?v=protection-release">
+<title data-zh="XGO-Duck 控制台">XGO-Duck</title><link rel="icon" type="image/png" href="/xgo-favicon.png"><link rel="stylesheet" href="style.css?v=vdiag-close">
 <link rel="stylesheet" href="/app-version.css"><script src="/app-version.js" defer></script>
-<link rel="stylesheet" href="hardware-check.css">
+<link rel="stylesheet" href="hardware-check.css?v=cover-screws">
+<link rel="stylesheet" href="robot-profile.css?v=bd-profile3">
 <main>
 <header class="panel-header">
-  <div><small>ARDUINO UNO Q</small> <span class="app-version" data-app-version hidden></span><h1>XGO Duck</h1></div>
+  <div class="panel-title-row">
+    <div class="panel-brand"><small>ARDUINO UNO Q</small> <span class="app-version" data-app-version hidden></span><h1 id="brand-title">XGO-Duck</h1></div>
+    <button id="robot-profile-trigger" class="profile-trigger" type="button" aria-haspopup="dialog" aria-controls="robot-profile-dialog" data-profile="duck">
+      <img id="robot-profile-thumb" src="/profile-duck.webp" alt="" width="36" height="36">
+      <span class="profile-trigger-text"><small id="robot-profile-caption" data-zh="外观与模型">Appearance &amp; models</small><strong id="robot-profile-name">XGO-Duck</strong></span>
+      <span class="profile-trigger-chevron" aria-hidden="true">▾</span>
+    </button>
+  </div>
   <div class="header-actions">
     <nav class="nav">
       <a href="/" aria-current="page" data-zh="控制">Control</a>
@@ -13,8 +21,8 @@
       <a href="/servo.html" data-zh="舵机设置">Servo setup</a>
       <a id="cockpit-link" href="/mobile.html" target="_blank" rel="noopener noreferrer" data-zh="语音交互驾驶舱">Cockpit</a>
       <a href="https://github.com/LuwuDynamics/xgoduck_runtime_arduino" target="_blank" rel="noopener noreferrer">GitHub</a>
-      <a href="https://wiki.xgorobot.com/xgo/kb/xgo-duck" target="_blank" rel="noopener noreferrer">Wiki</a>
-      <a href="https://wiki.xgorobot.com/xgo/kb/xgo-duck/duck-troubleshooting" target="_blank" rel="noopener noreferrer" data-zh="常见问题">FAQ</a>
+      <a href="https://wiki.xgorobot.com/xgo/kb/xgo-duck" target="_blank" rel="noopener noreferrer" data-zh="Wiki 文档">Wiki</a>
+      <a href="https://wiki.xgorobot.com/kb/the-xgo-series-robot/duck-troubleshooting?model=duck" data-zh-href="https://wiki.xgorobot.com/xgo/kb/xgo-duck/duck-troubleshooting" target="_blank" rel="noopener noreferrer" data-zh="常见问题">FAQ</a>
     </nav>
     <button id="language" type="button">中文</button>
     <button class="stop" id="stop" data-zh="舵机卸力">Torque off</button>
@@ -23,7 +31,8 @@
 <p id="message" data-zh="正在连接…">Connecting…</p>
 <div id="startup-check" class="warn" role="status" hidden>
   <p id="gain-check-warning" hidden><span id="gain-check-text"></span> <a href="/servo.html" data-zh="打开舵机设置">Open Servo setup</a></p>
-  <p id="imu-check-warning" hidden><span id="imu-check-text"></span> <a href="/calibrate.html" data-zh="打开标定">Open Calibration</a></p>
+  <p id="imu-check-warning" hidden><span id="imu-check-text"></span> <a href="/calibrate.html#imu-panel" data-zh="打开标定">Open Calibration</a></p>
+  <p id="imu-cod-warning" hidden><span id="imu-cod-text"></span> <a href="/calibrate.html#imu-panel" data-zh="立即去标定">Open IMU Calibration</a></p>
   <p id="overcurrent-check-warning" hidden><span id="overcurrent-check-text"></span> <a href="/servo.html#servo-protection" data-zh="打开舵机保护设置">Open servo protection settings</a></p>
 </div>
 <section class="metrics">
@@ -51,12 +60,20 @@
     <strong id="voltage">—</strong>
   </article>
   <article><small>IMU</small><strong id="imu">—</strong></article>
+  <article class="voice-metric">
+    <div class="voice-heading">
+      <small data-zh="语音延迟">Voice latency</small>
+      <button id="voice-latency-help" type="button" aria-haspopup="dialog" aria-controls="voice-latency-dialog" aria-label="Voice latency diagnostics" data-zh-aria-label="语音延迟诊断详情" data-zh="详情">Details</button>
+    </div>
+    <strong id="voice-latency">—</strong>
+    <small class="metric-sub" id="voice-latency-sub" data-zh="正在读取…">Reading…</small>
+  </article>
 </section>
 <p id="encoder-warning" class="warn" role="status" hidden></p>
 <p id="servo-alarms" class="warn" role="status" hidden></p>
 <section>
-  <h2><span data-zh="模式">Mode</span> <span id="mode">—</span></h2>
-  <div class="buttons"><button data-mode="shadow" data-zh="仅推理">Inference only</button><button data-hardware-arm data-mode="hold" data-zh="默认姿态">Default pose</button><button data-hardware-arm data-mode="policy" data-zh="行走 / 起身">Walk / get up</button><button data-hardware-arm id="pick" data-zh="叼东西">Pick</button><button data-hardware-arm id="roulade" data-zh="翻滚">Roulade</button><button data-hardware-arm id="sitstand" data-zh="坐下" disabled>Sit</button><button data-hardware-arm id="left_kick" data-zh="左脚踢球" disabled>Left kick</button><button data-hardware-arm id="right_kick" data-zh="右脚踢球" disabled>Right kick</button><label class="mode-toggle"><input id="roller-mode" type="checkbox" role="switch"><span data-zh="滑行模式">Skating mode</span> <span id="roller-state" data-zh="关">Off</span></label></div>
+  <h2><span data-zh="模式">Mode</span> <span id="mode-profile-pill" class="mode-profile-pill" data-profile="duck">XGO-Duck</span> <span id="mode">—</span></h2>
+  <div class="buttons"><button data-mode="shadow" data-zh="仅推理">Inference only</button><button data-hardware-arm data-mode="hold" data-zh="默认姿态">Default pose</button><button data-hardware-arm data-mode="policy" data-zh="行走 / 起身">Walk / get up</button><button data-hardware-arm id="pick" data-zh="叼东西">Pick</button><button data-hardware-arm id="roulade" data-zh="翻滚">Roulade</button><button data-hardware-arm id="headstand" data-zh="倒立" disabled hidden>Headstand</button><button data-hardware-arm id="sitstand" data-zh="坐下" disabled>Sit</button><button data-hardware-arm id="left_kick" data-zh="左脚踢球" disabled>Left kick</button><button data-hardware-arm id="right_kick" data-zh="右脚踢球" disabled>Right kick</button><label class="mode-toggle"><input id="roller-mode" type="checkbox" role="switch"><span data-zh="滑行模式">Skating mode</span> <span id="roller-state" data-zh="关">Off</span></label></div>
   <p class="hint" data-zh="默认姿态保持站立。行走 / 起身支持行走和跌倒后起身。可选择叼东西、翻滚、坐下、站起或踢球。滑行时请开启滑行模式。仅推理模式只预览动作。点击「舵机卸力」可释放扭矩。">Default pose holds a standing pose. Walk / get up walks and recovers after a fall. Choose Pick, Roulade, Sit/Stand or a kick to perform that action. Enable Skating mode for skating. Inference only previews motion; Torque off releases the motors.</p>
 </section>
 <section>
@@ -69,7 +86,7 @@
         <p id="single-control-help" data-zh="遥控时请只打开一个控制页。用手机遥控前，请先关闭电脑上的控制页，否则小鸭可能走走停停。">Keep only one control page open at a time. Before driving from your phone, close the control page on your computer or Duck may keep stopping.</p>
         <ol>
           <li><strong data-zh="检查舵机安装">Check servo installation</strong><p data-zh="卸力后，在舵机设置的「单舵机运动控制」中核对 ID、安装位置和顺序。检查舵盘和固定螺丝是否松动。">Release servo torque, then use Single-servo motion control in Servo setup to check IDs, mounting positions and order. Check the servo horns and retaining screws for looseness.</p></li>
-          <li><a href="/calibrate.html" data-zh="打开标定">Open Calibration</a><p data-zh="先按参考图统一标定 15 个舵机，再标定 IMU，最后检查默认姿势。">Use the reference photos to calibrate all 15 servos, then calibrate the IMU and check the default pose.</p></li>
+          <li><a href="/calibrate.html" data-zh="打开标定">Open Calibration</a><p data-zh="XGO-Duck 按参考图统一标定 15 个舵机并单独标定 30 号颈部舵机；XGO-BD 使用单舵机标定依次校准全部 15 个舵机。随后标定 IMU 并检查默认姿势。">For XGO-Duck, run unified 15-servo calibration and calibrate neck ID 30 separately; for XGO-BD, calibrate all 15 servos with Single-servo calibration. Then calibrate the IMU and check the default pose.</p></li>
           <li><a href="/servo.html" data-zh="打开舵机设置">Open Servo setup</a><p data-zh="扫描所有 ID，逐个写入 KP 5、KD 10，再读取核对保存值和运行值。断电重启后会加载保存值。">Scan all IDs. Set KP to 5 and KD to 10 on each servo, then read back the saved and runtime values. Power-cycling reloads the saved values.</p></li>
         </ol>
       </div>
@@ -108,4 +125,110 @@
   <p data-zh="显示「—」时，表示暂时没有读到舵机电压。">A dash (—) means there’s no recent voltage reading from the servos.</p>
   <form method="dialog"><button autofocus data-zh="关闭">Close</button></form>
 </dialog>
-<script src="panel-language.js?v=panel-nav"></script><script src="app.js?v=protection-release"></script><script src="hardware-check.js"></script></html>
+<dialog id="voice-latency-dialog" aria-labelledby="voice-latency-dialog-title">
+  <div class="vdiag-head">
+    <div class="vdiag-head-title">
+      <h2 id="voice-latency-dialog-title" data-zh="语音延迟与卡顿诊断">Voice latency &amp; diagnostics</h2>
+      <button id="vdiag-guide-btn" type="button" aria-expanded="false" aria-controls="vdiag-guide" data-zh="指标说明">Metrics guide</button>
+      <span class="vdiag-pill" id="vdiag-state">—</span>
+    </div>
+    <button type="submit" form="vdiag-close" autofocus data-zh="关闭">Close</button>
+  </div>
+  <div class="vdiag-guide" id="vdiag-guide" hidden>
+    <div class="vdiag-flow">
+      <span class="vdiag-node" data-zh="① 说完话">1. Speech end</span>
+      <span class="vdiag-arrow vdiag-arrow-net" data-zh="── 采音+网络 ──▶">── Mic+Net ──▶</span>
+      <span class="vdiag-node" data-zh="② VAD判停">2. VAD</span>
+      <span class="vdiag-arrow vdiag-arrow-asr" data-zh="── ASR识别 ──▶">── ASR ──▶</span>
+      <span class="vdiag-node" data-zh="③ 前置/意图">3. Pre-chat</span>
+      <span class="vdiag-arrow vdiag-arrow-cloud" data-zh="── LLM(+工具) ──▶">── LLM(+Tool) ──▶</span>
+      <span class="vdiag-node" data-zh="④ TTS(+垫后)">4. TTS(+Pad)</span>
+      <span class="vdiag-arrow vdiag-arrow-dev" data-zh="── 本机出声 ──▶">── Local ──▶</span>
+      <span class="vdiag-node" data-zh="⑤ 喇叭发声">5. Speaker</span>
+    </div>
+    <dl class="vdiag-glossary">
+      <dt data-zh="就绪 · 到服务器">Ready · Server RTT</dt>
+      <dd data-zh="还没开始聊天时，显示小鸭本地到语音云端服务器的网络往返耗时（TCP RTT，待机时约每 60 秒自动更新，也可点下方「测速」立即复测）。开始对话后会自动切换显示完整响应耗时（云端 + 网络 + 本机）。">Before chatting, shows the network round-trip time (TCP RTT) from Duck to the voice cloud server (auto-refreshed every ~60 s while idle, or via "Ping cloud"). After your first turn, it automatically switches to full response latency (Cloud + Net + Local).</dd>
+      <dt data-zh="全链路（① → ⑤）">Full E2E (1 → 5)</dt>
+      <dd data-zh="从你说完最后一个字到小鸭喇叭发出第一声的完整体感耗时（9 段串联相加，严丝合缝）。若服务端未下发分段指标，则退回显示「识别后总响应（③ → ⑤）」。">Total perceived latency from finishing speech to first sound at the speaker (exact sum of all 9 stages). Falls back to post-STT response (3 → 5) if the server does not send metrics.</dd>
+      <dt data-zh="采音+网络（估）">Mic + Net (est.)</dt>
+      <dd data-zh="本机麦克风采集（约 20 ms）+ 实测云端往返 RTT。因单向传输无法对表，使用实测 RTT 估算，误差通常在 ±20 ms 内。">Local mic capture (~20 ms) + measured cloud round-trip RTT.</dd>
+      <dt data-zh="VAD 判停 / ASR 识别">VAD stop / ASR</dt>
+      <dd data-zh="VAD 判停是说完后等待静默确认“已说完”的耗时；ASR 是转出最终文字的耗时（流式 ASR 若由云端自判停，VAD 显示「云端自判」，停顿与识别合算在 ASR 内）。">VAD is the post-speech silence check; ASR is speech-to-text finalization. For cloud-endpoint streaming ASR, VAD shows "Cloud auto" and ASR includes endpointing.</dd>
+      <dt data-zh="前置 / LLM / 工具">Pre-chat / LLM / Tool</dt>
+      <dd data-zh="「前置」包含角色配置刷新、意图识别、记忆与 RAG 检索；「LLM」是大模型生成首个播报字的思考耗时；「工具」是拍照、动作、查询等 MCP/Function Call 耗时。">Pre-chat covers config refresh, intent, memory, and RAG. LLM is thinking time to first spoken text. Tool tracks MCP/function calls separately.</dd>
+      <dt data-zh="TTS 首包 / 服务端垫后">TTS / Server pad</dt>
+      <dd data-zh="「TTS 首包」是首句文字进入语音合成到产出第 1 帧音频的耗时；「服务端垫后」是云端配置 tts_first_audio_delay_ms 的刻意等待（当前线上为 0 ms）。">TTS is first-frame synthesis time. Server pad is tts_first_audio_delay_ms (currently 0 ms on production).</dd>
+      <dt data-zh="本机出声">Local audio</dt>
+      <dd data-zh="小鸭收到首包语音后，在本地攒 2 帧防抖预缓冲（约 40 ms）+ 送入 USB 喇叭硬件缓冲（约 55 ms）的耗时。正常约 60–110 ms；超过 300 ms 才说明本机音频异常。">Prebuffer wait (~40 ms) + USB speaker hardware buffer (~55 ms). Normal is 60–110 ms; &gt;300 ms indicates a local audio issue.</dd>
+    </dl>
+  </div>
+  <div class="vdiag-banner" id="vdiag-banner" role="status">—</div>
+  <div class="vdiag-bar-wrap" id="vdiag-bar-wrap" hidden>
+    <div class="vdiag-bar-head">
+      <div class="vdiag-bar-title">
+        <span id="vdiag-bar-label" data-zh="最近一轮全链路拆解">Latest turn full breakdown</span>
+        <span class="vdiag-providers" id="vdiag-providers" hidden></span>
+      </div>
+      <div class="vdiag-bar-totals">
+        <strong id="vdiag-bar-total">—</strong>
+        <span class="vdiag-bar-sub" id="vdiag-bar-sub"></span>
+      </div>
+    </div>
+    <div class="vdiag-bar" id="vdiag-bar" aria-hidden="true"></div>
+    <div class="vdiag-stages" id="vdiag-stages" hidden></div>
+    <div class="vdiag-legend" id="vdiag-legend"></div>
+  </div>
+  <p class="vdiag-note" id="vdiag-note" data-zh="说明：连接支持全链路打点的服务器时，展示从说完话到喇叭发声的完整 9 段拆解；连接旧版服务器时自动展示识别后响应（云端 + 本机）。">Note: Shows all 9 stages from speech end to speaker output when the server reports metrics; falls back to post-STT (Cloud + Local) on older servers.</p>
+  <div class="vdiag-cards">
+    <article class="vdiag-card">
+      <small data-zh="本机音频链路">Local audio chain</small>
+      <div class="vdiag-kv" id="vdiag-audio-kv">—</div>
+    </article>
+    <article class="vdiag-card">
+      <small data-zh="网络与云端">Network &amp; cloud</small>
+      <div class="vdiag-kv" id="vdiag-net-kv">—</div>
+    </article>
+    <article class="vdiag-card">
+      <small data-zh="播报稳定性">Playback stability</small>
+      <div class="vdiag-kv" id="vdiag-stab-kv">—</div>
+    </article>
+  </div>
+  <div class="vdiag-turns-head">
+    <h3 data-zh="最近 10 轮对话（不含原话）">Recent 10 turns (no transcript)</h3>
+    <span class="vdiag-sid" id="vdiag-sid"></span>
+  </div>
+  <div class="vdiag-table-wrap">
+    <table>
+      <thead id="vdiag-turns-head">
+        <tr>
+          <th data-zh="时间">Time</th>
+          <th data-zh="总响应">Total</th>
+          <th data-zh="云端(LLM+TTS)">Cloud</th>
+          <th data-zh="本机出声">Local</th>
+          <th data-zh="状态">Tag</th>
+        </tr>
+      </thead>
+      <tbody id="vdiag-turns"></tbody>
+    </table>
+  </div>
+  <div class="vdiag-actions">
+    <div class="vdiag-actions-left">
+      <button id="voice-ping-btn" type="button" data-zh="测云端网络">Test cloud RTT</button>
+      <span class="vdiag-action-msg" id="voice-ping-msg"></span>
+    </div>
+    <div class="vdiag-actions-right">
+      <button id="voice-copy-btn" type="button" data-zh="复制诊断信息">Copy diagnostics</button>
+      <form id="vdiag-close" method="dialog"><button data-zh="关闭">Close</button></form>
+    </div>
+  </div>
+</dialog>
+<dialog id="imu-cod-dialog" aria-labelledby="imu-cod-dialog-title" aria-describedby="imu-cod-dialog-desc">
+  <h2 id="imu-cod-dialog-title" data-zh="建议重新标定 IMU（陀螺仪精度升级）">IMU gyroscope calibration recommended</h2>
+  <p id="imu-cod-dialog-desc"></p>
+  <div class="cod-dialog-actions">
+    <button id="imu-cod-later" type="button" data-zh="稍后再说">Later</button>
+    <a id="imu-cod-go" class="cod-dialog-primary" href="/calibrate.html#imu-panel" data-zh="立即去标定">Go to IMU Calibration</a>
+  </div>
+</dialog>
+<script src="panel-language.js?v=faq-i18n"></script><script src="robot-profile.js?v=bd-profile3"></script><script src="app.js?v=headstand-profile3"></script><script src="hardware-check.js?v=cover-print"></script></html>

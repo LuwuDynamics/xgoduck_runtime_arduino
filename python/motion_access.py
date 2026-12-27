@@ -7,6 +7,7 @@ import threading
 import time
 import uuid
 from controller import ACTION_PREPARE_TIMEOUT_S, BRIDGE_RECOVERY_REASON, ROLLER_YAW_LIMIT, ROULADE_S
+from robot_profile import DEFAULT_PROFILE, validate_robot_profile
 from recovery import Recovery
 from speech_mouth import OUTPUT_HZ, SpeechMouthMotion
 from motion_feedback import (LEG_IDS, HEAD_IDS, MOUTH_ID, SERVO_IDS,
@@ -142,6 +143,8 @@ class MotionAccess:
             reason = '鸭子趴倒、倾斜或姿态未知，请先完成站立。'
         elif (status.get('pick') or {}).get('active') or (status.get('roulade') or {}).get('active'):
             reason = '鸭子正在执行抓取或翻滚，请等待动作结束。'
+        elif (status.get('headstand') or {}).get('active'):
+            reason = '鸭子正在执行倒立，请先退出倒立。'
         elif ((sitstand.get('active') and not seated_head)
               or any((status.get(name) or {}).get('active') for name in ('left_kick', 'right_kick'))):
             reason = '鸭子正在执行坐站或踢腿，请等待动作结束。'
@@ -170,7 +173,7 @@ class MotionAccess:
                 return {'ok': False, 'reason': 'voice session ended'}
             if session != self.voice_session:
                 self.cancel('voice session changed')
-                self.speech_mouth.reset()
+                self.speech_mouth.reset_voice()
                 self.remote_sequences.clear()
                 self.remote_forward_stopped.clear()
                 self.remote_directions.clear()
@@ -240,6 +243,17 @@ class MotionAccess:
                 raise ValueError('voice session ended or heartbeat is stale')
             return self.speech_mouth.submit(session, utterance, sequence, points)
 
+    def duck_call_mouth(self, points):
+        with self.lock:
+            if not isinstance(points, list):
+                raise ValueError('invalid duck call mouth points')
+            if not points:
+                return self.speech_mouth.submit_duck_call([])
+            if (self.action and self.action['state'] == 'running'
+                    and self.action['kind'] in ('mouth', 'pick', 'roulade', 'stand', 'sit', 'left_kick', 'right_kick')):
+                return dict(ok=False, **self.speech_mouth.status())
+            return self.speech_mouth.submit_duck_call(points, status=self._lease_status())
+
     def web_mode(self, mode):
         if mode not in ('shadow', 'off', 'hold', 'policy', 'calibrate', 'servo_debug'):
             raise ValueError('unknown mode')
@@ -293,6 +307,13 @@ class MotionAccess:
             self._manual_action_started()
             return result
 
+    def web_headstand(self, action='toggle'):
+        with self.lock:
+            self.speech_mouth.override('special action owns mouth')
+            result = self.controller.set_headstand(action)
+            self._manual_action_started()
+            return result
+
     def _manual_action_started(self):
         # The controller has accepted a local button press. Cancel old jobs
         # without stopping the special model the button just started.
@@ -313,6 +334,18 @@ class MotionAccess:
             self._retire_remote_directions()
             self.cancel('manual walking-model takeover')
             return result
+
+    def web_robot_profile(self, profile):
+        profile = validate_robot_profile(profile)
+        with self.lock:
+            if profile != getattr(self.controller, 'robot_profile', DEFAULT_PROFILE):
+                self.calibration_pose_deadline = None
+                self._release_cockpit()
+                self._stop_gamepad_travel()
+                self.speech_mouth.override('robot profile switch')
+                self._retire_remote_directions()
+                self.cancel('robot profile switch')
+        return self.controller.set_robot_profile(profile)
 
     def gamepad_action(self, kind):
         with self.lock:
@@ -952,6 +985,8 @@ class MotionAccess:
                 c._stop_pick_locked()
                 self._stop_roulade()
                 c._stop_kick_locked()
+                if stop_manual:
+                    self.speech_mouth.override(reason, restore=False)
                 try:
                     if c.mode not in ('calibrate', 'servo_debug'):
                         c.command(twist=[0, 0, 0], mouth=0, source=c.input_source)
@@ -962,7 +997,8 @@ class MotionAccess:
             return {'ok': True}
 
     def _tick_speech_locked(self, status):
-        if self.voice_session is None or self.clock() - self.voice_seen > .8:
+        if self.speech_mouth.source != 'duck_call' and (
+                self.voice_session is None or self.clock() - self.voice_seen > .8):
             self.speech_mouth.override('voice unavailable')
         elif (self.action and self.action['state'] == 'running'
               and self.action['kind'] in ('mouth', 'pick', 'roulade', 'stand', 'sit', 'left_kick', 'right_kick')):

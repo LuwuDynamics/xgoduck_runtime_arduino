@@ -1713,10 +1713,14 @@ class VoiceMotionTest(unittest.TestCase):
             self.assertEqual(kick['status'], 'queued')
             self.assertEqual(self.c.sitstand_phase, 'stand')
             self.assertEqual(self.access.action['prepares_action'], kick['action_id'])
-            self.advance(fixture.ns['SITSTAND_STAND_S'])
-            self.assertIsNone(self.c.kick_side)
-            self.c.rx_time = self.now
-            self.c.step()
+            # The controller needs consecutive upright feedback frames before handing off.
+            for _ in range(round(fixture.ns['SITSTAND_STAND_S'] / fixture.ns['CONTROL_PERIOD'])):
+                self.c.rx_time = self.now
+                self.c.step()
+                self.assertIsNone(self.c.kick_side)
+                if self.c.sitstand_phase == 'idle':
+                    break
+                self.advance(fixture.ns['CONTROL_PERIOD'])
             self.assertEqual(self.c.sitstand_phase, 'idle')
             self.advance(.95)
             self.assertIsNone(self.c.kick_side)

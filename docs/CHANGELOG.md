@@ -1,5 +1,23 @@
 # XGO Duck AI 更新记录 / Changelog
 
+## 0.3.11 · 2026-12-27
+
+### 中文
+
+- 默认姿态从实测角度平滑过渡，按最大关节角差自动选择 1～2 秒。修复 STM32 串口重连时可能卡在等待就绪的问题。
+- 联网并绑定账号后仍保持蓝牙配网广播，方便用手机重新搜索设备并更换账号或 Wi-Fi。
+- 驾驶舱支持切换 XGO-Duck 和 XGO-BD，按机型加载运动模型和标定界面。摄像头翻转设置同时用于预览和 AI 拍照。
+- 新增 IMU 陀螺仪校准与异常恢复，更新行走、起身和轮滑模型。
+- 更新语音采集与播放，增加延迟诊断。手柄支持 SDL2，全量包包含对应的 ARM64 依赖。
+
+### English
+
+- Default pose now eases from the measured joint angles over 1–2 seconds, depending on the largest angle change. Fixed a deadlock that could leave the app waiting for the STM32 after a serial reconnect.
+- BluFi advertising stays on after Wi-Fi setup and account binding so you can find the device again to change accounts or networks.
+- Select XGO-Duck or XGO-BD in the cockpit to load the matching motion models and calibration interface. Camera orientation applies to both the preview and AI photos.
+- Added IMU gyroscope calibration and fault recovery. Updated the walking, get-up and roller models.
+- Updated voice capture and playback and added latency diagnostics. The full installer includes the ARM64 SDL2 package for gamepads.
+
 ## 0.3.10 · 2026-12-08
 
 ### 中文

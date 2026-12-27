@@ -129,12 +129,23 @@ def device_identity():
 
 
 def scale_pcm(pcm, volume):
-    samples = array.array('h')
-    samples.frombytes(pcm)
+    if not pcm:
+        return pcm
     gain = volume / 100
-    if gain > 1:
-        return array.array('h', (max(-32768, min(32767, int(x * gain))) for x in samples)).tobytes()
-    return array.array('h', (int(x * gain) for x in samples)).tobytes()
+    if gain <= 0:
+        return bytes(len(pcm))
+    if gain == 1:
+        return pcm
+    try:
+        import numpy as np
+        samples = np.frombuffer(pcm, dtype='<i2').astype(np.float32) * gain
+        return np.clip(samples, -32768.0, 32767.0).astype('<i2').tobytes()
+    except ImportError:
+        samples = array.array('h')
+        samples.frombytes(pcm)
+        if gain > 1:
+            return array.array('h', (max(-32768, min(32767, int(x * gain))) for x in samples)).tobytes()
+        return array.array('h', (int(x * gain) for x in samples)).tobytes()
 
 
 class CaptureGain:
@@ -232,21 +243,27 @@ def aec_playback_transform(volume, headroom_db, active, *, knee_volume=None):
         raise ValueError('knee_volume must be 0–99')
     if knee_volume is None or headroom_db == 0:
         attenuation = 10 ** (-headroom_db / 20)
-        return lambda pcm: volume.pcm(pcm, attenuation=attenuation if active() else 1.)
+        fn = lambda pcm: volume.pcm(pcm, attenuation=attenuation if active() else 1.)
+        fn.scalar_gain = lambda: (volume.software_gain * (attenuation if active() else 1.)) / 100.0
+        return fn
     span = 100.0 - float(knee_volume)
     table = tuple(
         1.0 if v <= knee_volume else 10 ** (-(headroom_db * (v - knee_volume) / span) / 20.0)
         for v in range(101)
     )
 
-    def transform(pcm):
+    def _active_attenuation():
         if not active():
-            return volume.pcm(pcm, attenuation=1.)
+            return 1.0
         level = int(round(getattr(volume, 'level', getattr(volume, 'value', 100))))
         if level < 0:
             level = 0
         elif level > 100:
             level = 100
-        return volume.pcm(pcm, attenuation=table[level])
+        return table[level]
 
+    def transform(pcm):
+        return volume.pcm(pcm, attenuation=_active_attenuation())
+
+    transform.scalar_gain = lambda: (volume.software_gain * _active_attenuation()) / 100.0
     return transform

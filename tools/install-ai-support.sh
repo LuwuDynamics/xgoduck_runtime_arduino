@@ -1,10 +1,34 @@
 #!/bin/bash
 # One-time UNO Q host setup and official default App.
 # Detects the startup USB role. App Lab Run starts the App and uploads the sketch.
+# SSH / Network Mode control:
+#   --enable-ssh  | DUCK_SSH_MODE=enable   (default) Enable ssh.service + avahi-daemon.service
+#   --disable-ssh | DUCK_SSH_MODE=disable  Disable ssh.service + avahi-daemon.service
+#   --keep-ssh    | DUCK_SSH_MODE=keep     Leave current host SSH state unchanged
 set -euo pipefail
 if [ "$(id -u)" != 0 ]; then
-    exec sudo bash "$0" "$@"
+    exec sudo DUCK_SSH_MODE="${DUCK_SSH_MODE:-}" bash "$0" "$@"
 fi
+ssh_mode="${DUCK_SSH_MODE:-enable}"
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --enable-ssh) ssh_mode=enable ;;
+        --disable-ssh) ssh_mode=disable ;;
+        --keep-ssh) ssh_mode=keep ;;
+        *)
+            echo "Unknown option: $1 (supported: --enable-ssh, --disable-ssh, --keep-ssh)" >&2
+            exit 2
+            ;;
+    esac
+    shift
+done
+case "$ssh_mode" in
+    enable|disable|keep) ;;
+    *)
+        echo "Invalid DUCK_SSH_MODE=$ssh_mode (expected enable, disable, or keep)." >&2
+        exit 2
+        ;;
+esac
 app_root="$(cd -- "$(dirname -- "$0")/.." && pwd -P)"
 if [ "$(uname -s)" != Linux ] || [ "$(uname -m)" != aarch64 ]; then
     echo 'Run on the UNO Q host after importing the App.' >&2
@@ -46,7 +70,7 @@ else
     runuser -u arduino -- python3 "$app_root/tools/prepare-ai-sketch.py"
 fi
 apt-get update
-apt-get install -y --no-upgrade python3-dbus python3-dbus-next python3-gi python3-evdev bluez network-manager ethtool alsa-utils v4l-utils libopus0 libportaudio2
+apt-get install -y --no-upgrade python3-dbus python3-dbus-next python3-gi python3-evdev libsdl2-2.0-0 bluez network-manager ethtool alsa-utils v4l-utils libopus0 libportaudio2
 install -d -m 0755 -o arduino -g arduino "$app_root/data"
 install -d -m 0700 -o arduino -g arduino "$app_root/data/voice-state"
 python3 "$app_root/tools/prepare-ai-native.py"
@@ -59,6 +83,26 @@ for file in server.py input_reader.py bluez_config.py gamecontrollerdb.txt unitr
     install -m 0644 "$app_root/tools/gamepad/$file" "$support_dir/$file"
 done
 python3 "$support_dir/bluez_config.py"
+kernel="$(uname -r)"
+if modinfo -k "$kernel" hid-nintendo >/dev/null 2>&1; then
+    install -d -m 0755 /etc/modules-load.d
+    printf 'hid-nintendo\n' > /etc/modules-load.d/duck-nintendo.conf
+    modprobe hid-nintendo || true
+else
+    case "$kernel" in
+        7.0.*)
+            if [ ! -f "/lib/modules/$kernel/build/Makefile" ] || ! command -v make >/dev/null 2>&1 || ! command -v gcc >/dev/null 2>&1; then
+                apt-get install -y --no-upgrade "linux-headers-$kernel" make gcc || true
+            fi
+            if [ -f "/lib/modules/$kernel/build/Makefile" ] && command -v make >/dev/null 2>&1 && command -v gcc >/dev/null 2>&1; then
+                sh "$app_root/tools/gamepad/install-nintendo-driver.sh" || \
+                    echo 'Warning: Switch Pro hid-nintendo build failed; run sudo sh tools/gamepad/install-nintendo-driver.sh manually.' >&2
+            else
+                echo "Warning: linux-headers-$kernel or make/gcc unavailable; skipping Switch Pro hid-nintendo driver." >&2
+            fi
+            ;;
+    esac
+fi
 for file in ai_server.py audio_caps.py blufi.py provisioning.py usb_prepare.py sketch_cache.py release_firmware.py; do
     install -m 0644 "$app_root/tools/ai-support/$file" "$support_dir/$file"
 done
@@ -121,6 +165,27 @@ systemctl restart xgoduck-ai-usb-startup.service
 systemctl restart xgoduck-ai-hardware.service
 runuser -u arduino -- arduino-app-cli properties set default "$app_root"
 systemctl enable arduino-app-cli.service
+case "$ssh_mode" in
+    keep)
+        echo 'SSH / Network Mode: left unchanged (keep).'
+        ;;
+    enable)
+        for unit in ssh.service avahi-daemon.service; do
+            if systemctl cat "$unit" >/dev/null 2>&1; then
+                systemctl enable --now "$unit"
+            fi
+        done
+        echo 'SSH / Network Mode: enabled (ssh.service + avahi-daemon.service).'
+        ;;
+    disable)
+        for unit in ssh.service avahi-daemon.service; do
+            if systemctl cat "$unit" >/dev/null 2>&1; then
+                systemctl disable --now "$unit"
+            fi
+        done
+        echo 'SSH / Network Mode: disabled (ssh.service + avahi-daemon.service).'
+        ;;
+esac
 # The old media service must not reclaim port 9528 after a reboot.
 arduino_uid="$(id -u arduino)"
 if [ -S "/run/user/$arduino_uid/bus" ]; then

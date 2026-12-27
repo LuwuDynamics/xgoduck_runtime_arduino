@@ -1,11 +1,19 @@
 <!doctype html>
 <html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title data-zh="舵机设置 · XGO Duck">Servo setup · XGO Duck</title><link rel="icon" type="image/png" href="/xgo-favicon.png"><link rel="stylesheet" href="style.css?v=panel-nav"><link rel="stylesheet" href="servo.css?v=raw-pos-readout">
+<title data-zh="舵机设置 · XGO-Duck">Servo setup · XGO-Duck</title><link rel="icon" type="image/png" href="/xgo-favicon.png"><link rel="stylesheet" href="style.css?v=panel-nav"><link rel="stylesheet" href="servo.css?v=per-servo-protection">
 <link rel="stylesheet" href="/app-version.css"><script src="/app-version.js" defer></script>
-<link rel="stylesheet" href="hardware-check.css">
+<link rel="stylesheet" href="hardware-check.css?v=cover-screws">
+<link rel="stylesheet" href="robot-profile.css?v=bd-profile3">
 <main class="page-servo">
 <header class="panel-header">
-  <div><small>ARDUINO UNO Q</small> <span class="app-version" data-app-version hidden></span><h1 data-zh="舵机设置">Servo setup</h1></div>
+  <div class="panel-title-row">
+    <div class="panel-brand"><small>ARDUINO UNO Q</small> <span class="app-version" data-app-version hidden></span><h1 data-zh="舵机设置">Servo setup</h1></div>
+    <button id="robot-profile-trigger" class="profile-trigger" type="button" aria-haspopup="dialog" aria-controls="robot-profile-dialog" data-profile="duck">
+      <img id="robot-profile-thumb" src="/profile-duck.webp" alt="" width="36" height="36">
+      <span class="profile-trigger-text"><small id="robot-profile-caption" data-zh="外观与模型">Appearance &amp; models</small><strong id="robot-profile-name">XGO-Duck</strong></span>
+      <span class="profile-trigger-chevron" aria-hidden="true">▾</span>
+    </button>
+  </div>
   <div class="header-actions">
     <nav class="nav">
       <a href="/" data-zh="控制">Control</a>
@@ -13,8 +21,8 @@
       <a href="/servo.html" aria-current="page" data-zh="舵机设置">Servo setup</a>
       <a id="cockpit-link" href="/mobile.html" target="_blank" rel="noopener noreferrer" data-zh="语音交互驾驶舱">Cockpit</a>
       <a href="https://github.com/LuwuDynamics/xgoduck_runtime_arduino" target="_blank" rel="noopener noreferrer">GitHub</a>
-      <a href="https://wiki.xgorobot.com/xgo/kb/xgo-duck" target="_blank" rel="noopener noreferrer">Wiki</a>
-      <a href="https://wiki.xgorobot.com/xgo/kb/xgo-duck/duck-troubleshooting" target="_blank" rel="noopener noreferrer" data-zh="常见问题">FAQ</a>
+      <a href="https://wiki.xgorobot.com/xgo/kb/xgo-duck" target="_blank" rel="noopener noreferrer" data-zh="Wiki 文档">Wiki</a>
+      <a href="https://wiki.xgorobot.com/kb/the-xgo-series-robot/duck-troubleshooting?model=duck" data-zh-href="https://wiki.xgorobot.com/xgo/kb/xgo-duck/duck-troubleshooting" target="_blank" rel="noopener noreferrer" data-zh="常见问题">FAQ</a>
     </nav>
     <button id="language" type="button">中文</button>
     <button class="stop" id="exit" title="Release torque and exit servo setup" data-zh-title="卸力并退出舵机设置" data-zh="舵机卸力">Torque off</button>
@@ -151,7 +159,7 @@
       <tbody></tbody>
     </table>
   </div>
-  <p class="hint" data-zh="开关逐台应用到已检测到的舵机。电流阈值广播写入，分辨率为 6.5 mA。">Switches apply to each detected servo. The current threshold is broadcast in 6.5 mA steps.</p>
+  <p class="hint" data-zh="上方按钮逐台应用到全部已检测舵机；点击下方表格中的单台状态可单独开启或关闭。电流阈值广播写入，分辨率为 6.5 mA。">Top buttons apply to all detected servos; click any row status below to toggle a single servo. The current threshold is broadcast in 6.5 mA steps.</p>
 </section>
 </main>
 <dialog id="scan-empty" aria-labelledby="scan-empty-title">
@@ -180,6 +188,6 @@
   <form method="dialog"><button autofocus data-zh="关闭大图">Close photo</button></form>
   <img width="1080" height="1919" alt="">
 </dialog>
-<script src="panel-language.js?v=panel-nav"></script><script src="servo-model.js?v=servo-cases"></script><script src="servo.js?v=raw-pos-readout"></script>
-<script src="hardware-check.js"></script>
+<script src="panel-language.js?v=faq-i18n"></script><script src="robot-profile.js?v=bd-profile3"></script><script src="servo-model.js?v=servo-cases"></script><script src="servo.js?v=per-servo-protection"></script>
+<script src="hardware-check.js?v=cover-print"></script>
 </html>

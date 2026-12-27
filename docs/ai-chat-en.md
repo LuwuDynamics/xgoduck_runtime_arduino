@@ -193,11 +193,11 @@ If downloads on the board remain slow, prepare dependencies on your computer and
 
 ## Phone discovery, Wi-Fi and binding
 
-An offline, unbound or cloud-check-failing board advertises a name such as **`XGO-DuckABCD`**, with a suffix from its persistent device ID. A screen, microphone or speaker is unnecessary. Sign into the matching client from the table, open Add Device, grant the platform's Bluetooth permissions and select the board.
+From startup, the board continuously advertises a name such as **`XGO-DuckABCD`**, with a suffix from its persistent device ID. A screen, microphone or speaker is unnecessary. Sign into the matching client from the table, open Add Device, grant the platform's Bluetooth permissions and select the board.
 
 Scan Wi-Fi and send the SSID/password. The existing BluFi service (FFFF / FF01 / FF02) carries Wi-Fi settings only. Open networks and WPA/WPA2 Personal credentials are supported; configure enterprise networks or captive portals separately in Linux. Successful provisioning returns the stable device ID, which the client binds to the account on **its own server**. Select an agent there. The board checks binding on **its locally selected cloud**, obtains MQTT credentials and starts chat/MCP.
 
-Advertising stops once the board is online and binding checks succeed, after an active phone setup session finishes. Wi-Fi loss reopens provisioning. Temporary cloud failures retain a known binding from the same endpoint and retry; they are not treated as an unbind. If the wrong client region was used, Wi-Fi may still connect while the selected cloud remains unbound. Use the matching client or explicitly change the board's region.
+BluFi stays available after Wi-Fi setup and account binding. To change accounts or Wi-Fi networks, open Add Device and scan again. Nearby phones can also connect and submit new Wi-Fi settings. The cloud still checks account binding. Scanning again does not unlink the current account. During a temporary cloud outage, the board retains the binding for that endpoint and retries. If the wrong client region was used, Wi-Fi may still connect while the selected cloud remains unbound. Use the matching client or explicitly change the board's region.
 
 Without USB audio, the cloud MCP service remains available with `waiting_audio`. Plugging devices in reopens the session. The microphone and speaker can be separate USB devices. ALSA plug converts their audio formats.
 
@@ -356,7 +356,7 @@ curl -fsS http://127.0.0.1:9527/api/voice/status | python3 -m json.tool
 
 `awaiting_network` means provision Wi-Fi. `awaiting_binding` means check the matching client and account. If `checking_binding` persists or there is a `cloud_error`, check internet access, DNS, the clock and service reachability. You can also choose a region in the cockpit. `waiting_audio` permits MCP while waiting for USB audio. A helper or identity error calls for checking the current App path and reinstalling host support, while retaining the saved device ID.
 
-For missing Bluetooth discovery, check helper startup, existing binding/advertisement state and actual radio errors. If autostart fails, check the default App, completed first build, App Lab console and official daemon logs. If 9528 is busy after reboot, check the old media service. Provisioning code does not repair OS Wi-Fi or Bluetooth driver faults.
+If the board is missing from a scan, check the hardware service and Bluetooth, and disconnect any previous phone session. Advertising pauses if the hardware service and App report different device IDs and resumes when they match. If autostart fails, check the default App, completed first build, App Lab console and official daemon logs. If 9528 is busy after reboot, check the old media service. Provisioning code does not repair OS Wi-Fi or Bluetooth driver faults.
 
 The helper can advertise even if App dependencies are not yet ready. If the official daemon failed before Python on a first offline boot, successful phone provisioning permits one retry only for this App while it remains the default. A manually stopped App that already ran is not restarted by that recovery path.
 

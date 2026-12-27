@@ -12,6 +12,8 @@ import wave
 from app_paths import ROOT, PRIVATE
 from audio_devices import prepare_capture, select_audio, usb_audio_cards
 from duck_sound import KINDS, sound_pcm
+from robot_profile import load_robot_profile
+from speech_mouth import duck_call_mouth_points
 
 BENCH_DIR = ROOT / 'tools/device-test'
 sys.path.insert(0, str(BENCH_DIR))
@@ -51,14 +53,30 @@ class AudioGate:
 
 
 class MediaBench(legacy.Bench):
-    def __init__(self, config, volume, gate):
+    def __init__(self, config, volume, gate, *, duck_call_mouth=None):
         self.config, self.product_volume, self.gate = config, volume, gate
+        self.duck_call_mouth = duck_call_mouth
         self.audio_tokens = {}
+        self._duck_call_mouth_lock = threading.Lock()
+        self._duck_call_mouth_gens = {}
+        self._duck_call_mouth_seq = 0
         super().__init__()
 
     def camera_path(self):
         selected = self.config.get()['camera_device']
         return selected if selected and Path(selected).exists() else super().camera_path() if not selected else None
+
+    def camera_flipped(self):
+        value = self.config.get().get('camera_flip')
+        if value is None:
+            return load_robot_profile() == 'bd'
+        return bool(value)
+
+    def set_camera_flip(self, enabled):
+        if not isinstance(enabled, bool):
+            raise ValueError('camera flip must be true or false')
+        self.config.update({'camera_flip': enabled})
+        return super().set_camera_flip(enabled)
 
     def audio_card(self):
         return select_audio(usb_audio_cards(), 'output', self.config.get()['output_device'])['card']
@@ -86,6 +104,8 @@ class MediaBench(legacy.Bench):
 
     def audio_start(self, kind, volume=None, seconds=5, source='music', cancel=None, *, warning=False):
         token = self.gate.acquire(timeout=1.5) if warning else self.gate.acquire()
+        duck_call_pcm = None
+        duck_call_gen = None
         # Never hold the Bench lock across chat shutdown.
         try:
             with self.lock:
@@ -125,6 +145,7 @@ class MediaBench(legacy.Bench):
                         rate = 24000
                         identity = os.environ.get('DUCK_DEVICE_ID', 'XGO-Duck')
                         pcm = sound_pcm(DUCK_CALL_SOURCES[source], identity, 0, rate, settings['output_gain_db'])
+                        duck_call_pcm = (pcm, rate)
                         path = self.dir / 'duck-call.wav'
                         with wave.open(str(path), 'wb') as audio:
                             audio.setparams((1, 2, rate, 0, 'NONE', 'not compressed'))
@@ -145,11 +166,30 @@ class MediaBench(legacy.Bench):
                 self.audio, self.audio_kind, self.audio_error = proc, kind, ''
                 self.audio_started = time.monotonic()
                 self.audio_tokens[proc] = token
+                if duck_call_pcm is not None:
+                    with self._duck_call_mouth_lock:
+                        self._duck_call_mouth_seq += 1
+                        duck_call_gen = self._duck_call_mouth_seq
+                        self._duck_call_mouth_gens[proc] = duck_call_gen
                 threading.Thread(target=self.finish_audio, args=(proc, kind, log), daemon=True).start()
-                return proc
         except Exception:
             self.gate.release(token)
             raise
+        if duck_call_pcm is not None and self.duck_call_mouth is not None:
+            self._start_duck_call_mouth(duck_call_gen, *duck_call_pcm)
+        return proc
+
+    def _start_duck_call_mouth(self, gen, pcm, rate):
+        points = duck_call_mouth_points(pcm, rate)
+        if not points:
+            return
+        with self._duck_call_mouth_lock:
+            if gen != self._duck_call_mouth_seq:
+                return
+            try:
+                self.duck_call_mouth(points)
+            except (OSError, ValueError):
+                pass
 
     def play_battery_warning(self, reminder=False):
         cue = 'charge-reminder' if reminder else 'low-battery'
@@ -167,6 +207,16 @@ class MediaBench(legacy.Bench):
         finally:
             with self.lock:
                 token = self.audio_tokens.pop(proc, None)
+            with self._duck_call_mouth_lock:
+                gen = self._duck_call_mouth_gens.pop(proc, None)
+                stopped_or_failed = bool(getattr(proc, 'duck_stopping', False) or proc.returncode != 0)
+                if gen is not None and stopped_or_failed and gen == self._duck_call_mouth_seq:
+                    self._duck_call_mouth_seq += 1
+                    if self.duck_call_mouth is not None:
+                        try:
+                            self.duck_call_mouth([])
+                        except (OSError, ValueError):
+                            pass
             if token is not None:
                 self.gate.release(token)
 
@@ -228,6 +278,7 @@ def vision_type():
                     raise ValueError('Camera capture was stopped.')
                 if not ok or proc.poll() is not None or not self.bench.jpeg:
                     raise ValueError('USB camera did not produce a fresh frame.')
-                jpeg = self.bench.jpeg
+                jpeg, seq = self.bench.jpeg, self.bench.frames
+            jpeg = self.bench.orient_jpeg(jpeg, seq)
             return jpeg, Image.open(io.BytesIO(jpeg)).convert('RGB')
     return USBVision

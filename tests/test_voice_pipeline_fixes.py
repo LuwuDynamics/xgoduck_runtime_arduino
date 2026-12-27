@@ -219,6 +219,52 @@ class SpeakingWatchdogAndStateTest(unittest.IsolatedAsyncioTestCase):
             await app.start_chat(wake_word="小鸭")
             self.assertIsNone(app.audio.on_idle_audio)
 
+    async def test_goodbye_channel_close_drains_farewell_tts_before_idle(self):
+        import threading
+        app, DeviceState = _make_app({"speaking_no_audio_timeout_s": 0})
+        app.protocol.is_audio_channel_opened.return_value = True
+        app.protocol.session_id = "chan-1"
+        drain_release = threading.Event()
+        idle_flag = [False]
+        app.audio.is_playback_idle = Mock(side_effect=lambda: idle_flag[0])
+
+        def wait_done(timeout=30.0):
+            drain_release.wait(2.0)
+            idle_flag[0] = True
+            return True
+
+        app.audio.wait_playback_done = Mock(side_effect=wait_done)
+        try:
+            app._set_state(DeviceState.SPEAKING)
+            app._tts_generation = 10
+            app.audio.clear_play_queue.reset_mock()
+
+            # Server sends tts:stop followed 12ms later by goodbye (channel close)
+            # while ~1s of farewell TTS audio is still draining in the playback ring.
+            app._handle_tts({"state": "stop", "session_id": "chan-1"})
+            app.protocol.is_audio_channel_opened.return_value = False
+            await app._on_audio_channel_closed()
+
+            # Must NOT cut off the farewell or clear_play_queue immediately!
+            self.assertEqual(app.state, DeviceState.SPEAKING)
+            app.audio.clear_play_queue.assert_not_called()
+            app.audio.set_capture_enabled.assert_called_with(False)
+            await asyncio.sleep(0.02)
+            self.assertEqual(app.audio.wait_playback_done.call_count, 1)
+
+            # Once playback finishes draining, app cleanly transitions to IDLE.
+            drain_release.set()
+            for _ in range(50):
+                if app.state == DeviceState.IDLE:
+                    break
+                await asyncio.sleep(0.01)
+            self.assertEqual(app.state, DeviceState.IDLE)
+            self.assertEqual(app.audio.clear_play_queue.call_count, 1)
+        finally:
+            drain_release.set()
+            app._cancel_listen_timeout()
+            app._cancel_speaking_timeout()
+
 
 class ProtocolIdleTimeoutTest(unittest.IsolatedAsyncioTestCase):
     async def test_is_audio_channel_opened_schedules_close_and_notifies_app(self):

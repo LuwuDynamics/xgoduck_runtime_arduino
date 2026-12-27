@@ -1,3 +1,5 @@
+import asyncio
+import gc
 import json
 import threading
 import sys
@@ -25,6 +27,7 @@ from servo_feedback_log import ServoFeedbackLog
 from media_proxy import register_media
 from gamepad import register_gamepad
 from motion_access import MotionAccess
+from robot_profile import profile_info, validate_robot_profile
 from voice_config import VoiceConfig
 from voice_region import register_voice_region
 from voice_supervisor import VoiceSupervisor
@@ -77,6 +80,8 @@ def voice_dispatch(method, path, body):
         return access.start_action(**body)
     if method == 'POST' and path == '/speech-mouth':
         return access.speech(**body)
+    if method == 'POST' and path == '/duck-call-mouth':
+        return access.duck_call_mouth(**body)
     if method == 'POST' and path == '/cancel':
         return access.cancel('voice session suspended')
     raise ValueError('Unknown motion IPC route')
@@ -202,6 +207,12 @@ def roulade(_body: dict = None):
     try: return access.web_action('roulade')
     except ValueError as exc: raise HTTPException(400, str(exc))
 
+def headstand(body: dict = None):
+    try:
+        action = (body or {}).get('action', 'toggle')
+        return access.web_headstand(action)
+    except (TypeError, ValueError) as exc: raise HTTPException(400, str(exc))
+
 def sitstand(body: dict):
     try: return access.web_sitstand(body['action'])
     except (KeyError, TypeError, ValueError) as exc: raise HTTPException(400, str(exc))
@@ -282,12 +293,47 @@ async def app_version():
 async def app_status():
     return _json_response(controller.status())
 
+def _effective_camera_flip():
+    value = voice_config.get().get('camera_flip')
+    if value is None:
+        return controller.robot_profile == 'bd'
+    return bool(value)
+
+def robot_profile_read():
+    return _json_response(dict(profile_info(controller.robot_profile),
+                               camera_flip=_effective_camera_flip()))
+
+async def robot_profile_write(request: Request, body: dict):
+    origin = request.headers.get('origin')
+    if origin and urlsplit(origin).netloc != request.headers.get('host'):
+        raise HTTPException(403, 'Request origin mismatch.')
+    if not isinstance(body, dict) or 'profile' not in body:
+        raise HTTPException(400, 'Select duck or bd.')
+    try:
+        profile = validate_robot_profile(body['profile'])
+        result = await asyncio.to_thread(access.web_robot_profile, profile)
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(400, str(exc))
+    if result.get('changed'):
+        default_flip = bool(result['default_camera_flip'])
+        try:
+            await asyncio.to_thread(voice.call, '/camera-flip', {'flipped': default_flip})
+        except (OSError, ValueError):
+            try:
+                voice_config.update({'camera_flip': default_flip})
+            except (OSError, ValueError):
+                pass
+    return _json_response(dict(result, camera_flip=_effective_camera_flip()))
+
 
 ui.expose_api('GET', '/api/version', app_version)
 ui.expose_api('GET', '/api/status', app_status)
+ui.expose_api('GET', '/api/robot/profile', robot_profile_read)
+ui.expose_api('POST', '/api/robot/profile', robot_profile_write)
 ui.expose_api('GET', '/api/tof/status', tof_status)
 ui.expose_api('POST', '/api/tof/avoidance', tof_avoidance)
 ui.expose_api('GET', '/api/voice/status', voice.status)
+ui.expose_api('POST', '/api/voice/ping', voice.ping)
 register_voice_region(ui, voice, voice_config)
 ui.expose_api('POST', '/api/mode', mode)
 ui.expose_api('POST', '/api/heading-hold', heading_hold)
@@ -300,6 +346,7 @@ ui.expose_api('POST', '/api/imu-calibration', imu_calibration)
 ui.expose_api('POST', '/api/action-scale', action_scale)
 ui.expose_api('POST', '/api/pick', pick)
 ui.expose_api('POST', '/api/roulade', roulade)
+ui.expose_api('POST', '/api/headstand', headstand)
 ui.expose_api('GET', '/api/roulade-timing', controller.roulade_timing)
 ui.expose_api('POST', '/api/sitstand', sitstand)
 ui.expose_api('POST', '/api/right_kick', right_kick)
@@ -317,6 +364,10 @@ ui.expose_api('GET', '/api/servo/overcurrent-check', controller.servo_parameters
 ui.expose_api('POST', '/api/servo/test', servo_test)
 ui.expose_api('POST', '/api/servo', servo_action)
 worker = threading.Thread(target=controller.run, name='policy50', daemon=True)
+# Freeze long-lived startup objects (imports, ONNX sessions, WebUI routes) out of
+# cyclic GC scans so Gen-2 collections cannot stall the 50 Hz policy / Bridge loop.
+gc.collect()
+gc.freeze()
 bridge_recovery.start()
 avoidance.start()
 worker.start()

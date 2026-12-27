@@ -630,7 +630,7 @@ async def check():
                 try:
                     profile = app.config['wakeword']
                     assert profile['shared_capture'] is True
-                    assert profile.get('playback_threshold') == (.50 if model == 'xiaoya.onnx' else None)
+                    assert profile.get('playback_threshold') == (.63 if model == 'xiaoya.onnx' else None)
                     assert app._wake_word() == config.region_status()['wake_phrase'] == phrase
                     if model is None:
                         assert 'model_path' not in profile and 'input_scale' not in profile

@@ -1,6 +1,6 @@
 (() => {
   const $=id=>document.getElementById(id), t=window.DuckI18n.t;
-  let media=null,robot=null,gamepad=null,streaming=false,cameraBusy=false,lightBusy=false,mediaBusy=false,usbBusy=false,padBusy=false;
+  let media=null,robot=null,gamepad=null,streaming=false,cameraBusy=false,lightBusy=false,flipBusy=false,mediaBusy=false,usbBusy=false,padBusy=false;
   let volumeDirty=false,volumeSaving=false,pendingVolume=null;
   let live=null,wake=null,noticeTimer=null,audioContext=null,mediaRevision=0,usbRevision=0,activePanel='quick',speakerTesting=false;
   let audioState='listenIdle',audioValues={};
@@ -19,6 +19,22 @@
   // Port 80 opens the cockpit; the original desktop page stays on port 9527.
   const desktopURL=new URL('/',location.href);desktopURL.port='9527';
   document.querySelectorAll('[data-desktop-link]').forEach(link=>link.href=new URL(link.dataset.desktopLink||'/',desktopURL).href);
+  let imuCodBannerDismissed=null;
+  const imuCodKey=imu=>'xgoduck.cockpitImuCodDismissed:'+(imu?.cod_usid||'default')+':'+(imu?.cod_reason||'missing');
+  const isImuCodDismissed=imu=>{
+    const key=imuCodKey(imu);
+    if(imuCodBannerDismissed===key)return true;
+    try{return sessionStorage.getItem(key)==='1';}catch{return false;}
+  };
+  $('imuCodBannerClose')?.addEventListener('click',()=>{
+    const imu=robot?.imu_calibration;
+    if(imu){
+      const key=imuCodKey(imu);
+      imuCodBannerDismissed=key;
+      try{sessionStorage.setItem(key,'1');}catch{}
+    }
+    if($('imuCodBanner'))$('imuCodBanner').hidden=true;
+  });
   $('openWalkingHelp')?.addEventListener('click',()=>$('walkingHelpDialog').showModal());
   const modeKeys={shadow:'modeShadow',off:'modeOff',hold:'modeHold',policy:'modePolicy',calibrate:'modeCalibrate',servo_debug:'modeServo'};
   const errorKeys={
@@ -60,18 +76,29 @@
     batteryChip.setAttribute('aria-label',voltageLabel+' '+voltageText);
     batteryChip.title=t('voltageSource');
     batteryChip.classList.toggle('low-voltage',showLowVoltage);
+    const codBanner=$('imuCodBanner');
+    if(codBanner){
+      const imu=robot?.imu_calibration;
+      const imuReady=!!robot?.imu_ok&&robot.feedback_age_ms!=null&&robot.feedback_age_ms<150;
+      const showCod=imuReady&&!!imu?.calibrated&&!!imu?.cod_needed&&!imu?.active&&!isImuCodDismissed(imu);
+      codBanner.hidden=!showCod;
+      if(showCod){
+        $('imuCodBannerText').textContent=t(imu.cod_reason==='board_changed'?'imuCodBoardChanged':'imuCodMissing');
+      }
+    }
     const previewFps=Number.isFinite(cam?.preview_fps_limit)?`≤${cam.preview_fps_limit}`:cam?.fps||0;
     $('videoStats').textContent=cam?.running&&cam.ready?t('cameraLive',{fps:previewFps}):t(cam?.running?'cameraStarting':'cameraOff');
     $('robotMode').textContent=robot?(modeKeys[robot.mode]?t(modeKeys[robot.mode]):robot.mode):t('disconnected');
     $('telemetry').textContent=robot?t('feedback',{hz:Number(robot.feedback_hz||0).toFixed(0),torque:t(robot.enabled?'torqueOn':'torqueOff')}):t('waitingFeedback');
     const padConnected=!!gamepad?.input?.connected,padEnabled=!!gamepad?.control?.enabled;
-    $('padLink').textContent=t(padConnected?(padEnabled?'gamepadActive':'gamepadReady'):'gamepadMissing');
+    const padPending=padConnected&&!padEnabled&&!!gamepad?.control?.auto_pending;
+    $('padLink').textContent=t(padConnected?(padEnabled?'gamepadActive':padPending?'gamepadCenteringChip':'gamepadReady'):'gamepadMissing');
     if(padControl){
       padControl.hidden=!padConnected&&!padEnabled;
       padControl.disabled=padBusy||(!padEnabled&&(!padConnected||!!gamepad?.control?.learning));
       padControl.setAttribute('aria-checked',String(padEnabled));
-      padControl.textContent=t(padBusy?(padEnabled?'gamepadStopping':'gamepadStarting'):padEnabled?'gamepadStop':'gamepadStart');
-      const padHint=t(padEnabled?'gamepadStopHint':'gamepadStartHint');
+      padControl.textContent=t(padBusy?(padEnabled||padPending?'gamepadStopping':'gamepadStarting'):padEnabled?'gamepadStop':padPending?'gamepadCancelAuto':'gamepadStart');
+      const padHint=t(padEnabled?'gamepadStopHint':padPending?'gamepadCancelAuto':'gamepadStartHint');
       padControl.title=padHint;
       padControl.setAttribute('aria-label',padHint);
     }
@@ -96,6 +123,16 @@
       lightReady&&light.error?message(light.error):t(lightStatus);
     const fill=$('feed').classList.contains('fill');
     $('fit').textContent=t(fill?'fitView':'fillView');$('fit').setAttribute('aria-pressed',String(fill));
+    const flipButton=$('flipCamera');
+    if(flipButton){
+      const flipped=cam?.flipped===true;
+      flipButton.disabled=flipBusy||!media;
+      flipButton.setAttribute('aria-checked',String(flipped));
+      flipButton.textContent=t(flipBusy?'flipCameraSwitching':flipped?'flipCameraOn':'flipCameraOff');
+      flipButton.title=t('flipCameraHint');
+    }
+    window.DuckProfile?.syncFromStatus(robot);
+    window.DuckProfile?.syncCameraFlip(cam?.flipped);
     const volumeText=Number.isFinite(a?.volume)?a.volume+'%':'—';
     const busy=!!live||mediaBusy;
     if(volumeButton){
@@ -233,6 +270,18 @@
     catch(error){notify(message(error));}finally{lightBusy=false;render();}
   }
   $('lightOn').onclick=()=>light(true);$('lightOff').onclick=()=>light(false);
+  async function toggleCameraFlip(){
+    if(flipBusy||!media)return;
+    const next=!(media?.camera?.flipped===true);
+    flipBusy=true;mediaRevision++;render();
+    try{
+      media=await api('media/camera/flip',{flipped:next});
+      window.DuckProfile?.syncCameraFlip(media?.camera?.flipped);
+      notify(t(media?.camera?.flipped?'flipCameraOnNotice':'flipCameraOffNotice'));
+    }catch(error){notify(message(error));}
+    finally{flipBusy=false;mediaRevision++;render();}
+  }
+  $('flipCamera')?.addEventListener('click',toggleCameraFlip);
   cockpit.addEventListener('contextmenu',event=>{
     if(event.target===cockpit||event.target===feed||event.target.closest('.stick-pad'))event.preventDefault();
   });
@@ -298,7 +347,7 @@
   usbButtons.forEach(button=>button.onclick=switchUsb);
   async function toggleGamepadControl(){
     if(padBusy)return;
-    const next=!gamepad?.control?.enabled;
+    const next=!gamepad?.control?.enabled&&!gamepad?.control?.auto_pending;
     if(next&&!gamepad?.input?.connected)return;
     if(next&&window.DuckRemoteNotice&&!window.DuckRemoteNotice.allow())return;
     padBusy=true;usbRevision++;render();
@@ -427,6 +476,16 @@
   document.addEventListener('visibilitychange',()=>{if(document.hidden)leave();else{render();if(media?.camera.running)requestWake();}});
   window.addEventListener('pagehide',leave);
   window.addEventListener('duck-languagechange',()=>{notify('');render();syncGamepadLanguage();});
+  window.addEventListener('duck-profilechange',async()=>{
+    mediaRevision++;
+    try{
+      const [statusRes,mediaRes]=await Promise.allSettled([api('status'),api('media/status')]);
+      if(statusRes.status==='fulfilled')robot=statusRes.value;
+      if(mediaRes.status==='fulfilled')media=mediaRes.value;
+      window.DuckMotion.update(robot,gamepad?.control?.enabled===true,window.DuckMotion.revision);
+      render();
+    }catch{}
+  });
   window.addEventListener('duck-tof-layout',render);
   window.addEventListener('message',event=>{
     if(event.origin!==location.origin||event.data?.type!=='duck-gamepad-state'||!event.data.state)return;
@@ -469,7 +528,7 @@
       const revision=mediaRevision,usbSnapshot=usbRevision,motionSnapshot=window.DuckMotion.revision;
       const results=await Promise.allSettled([api('status'),api('media/status'),api('gamepad/status')]);
       robot=results[0].status==='fulfilled'?results[0].value:null;
-      if(revision===mediaRevision&&!cameraBusy&&!lightBusy&&!mediaBusy){
+      if(revision===mediaRevision&&!cameraBusy&&!lightBusy&&!flipBusy&&!mediaBusy){
         media=results[1].status==='fulfilled'?results[1].value:null;
         window.DuckBinding?.updateCameraAvailability(media?.camera?.available===true&&!document.hidden);
       }

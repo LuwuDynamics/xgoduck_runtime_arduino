@@ -1,12 +1,24 @@
-# XGO Duck AI
+# XGO-Duck / XGO-BD AI
 
-[English](README.md) · 简体中文 · [XGO Duck 官方 Wiki](https://wiki.xgorobot.com/kb/the-xgo-series-robot/models/duck) · [常见问题](https://wiki.xgorobot.com/xgo/kb/xgo-duck/duck-troubleshooting) · [更新记录](docs/CHANGELOG.md)
+[English](README.md) · 简体中文 · [官方 Wiki](https://wiki.xgorobot.com/kb/the-xgo-series-robot/models/duck) · [常见问题](https://wiki.xgorobot.com/xgo/kb/xgo-duck/duck-troubleshooting) · [更新记录](docs/CHANGELOG.md)
 
-在 Arduino UNO Q 上运行小鸭的语音聊天、运动控制、USB 音视频和 ToF 测距。日常操作使用浏览器，不需要给小鸭连接屏幕。
+在 Arduino UNO Q 上运行 **XGO-Duck** 与 **XGO-BD** 的语音聊天、运动控制、USB 音视频和 ToF 测距。两款机型共用同一套硬件底盘（15 舵机，含嘴部）与同一份安装包，日常操作使用浏览器，不需要连接屏幕。
 
 先准备 Arduino UNO Q（官方 Debian 13）、扩展板、USB 数据线、电池和舵机。聊天需要 USB 麦克风和扬声器，摄像头和板载 Qwiic 接口上的 VL53L5CX ToF 可按需安装。
 
-下面按官方开发者指南的七步顺序配置，使用本仓库的 XGO Duck AI 安装包和启动命令。
+## 支持机型
+
+| 机型 | 外观与说明 | 运动模型目录 | 摄像头默认方向 | 舵机标定方式 |
+| --- | --- | --- | --- | --- |
+| **XGO-Duck**（默认） | 经典鸭子外观 | `python/` | 正向（0°） | 坐姿统一标定 + 30 号颈部单标 |
+| **XGO-BD** | BD 探索者外观 | `python/bd_models/`（独立模型集） | 后端默认 180° 翻转 | 全部 15 舵机单舵机标定 |
+
+<img src="assets/profile-bd.webp" alt="XGO-BD 外观" width="320">
+
+- **切换入口**：启动后在控制调试中心（`http://<板子IP>:9527/`）顶部右侧的「外观与模型」按钮，或驾驶舱（`http://<板子IP>/`）顶部「外观」胶囊 / `⚙ 设置 → 常规` 中切换。
+- **自动联动与持久化**：切换外观前会自动释放舵机扭矩，重新加载对应目录的 ONNX 运动模型，并同步更新后端摄像头默认翻转方向（驾驶舱实时预览、保存照片与 AI 识图统一生效）。机型选择持久保存在 `data/robot_profile.json`，重启后保持；驾驶舱工具栏也保留「翻转画面」开关可随时手动微调。
+
+下面按官方开发者指南的七步顺序配置，使用本仓库的安装包和启动命令。
 
 **下面这段提示词可以让 AI 代你完成第 1～4 步。** 安装验证通过后，直接从第 5 步继续。
 
@@ -37,9 +49,9 @@ https://github.com/LuwuDynamics/xgoduck_runtime_arduino#ai-assisted-install
 
 ### 全量首装 ZIP
 
-完成 UNO Q 的初始设置，通过 Wi-Fi SSH 登录官方 Debian 13 ARM64 系统。参考首装环境预留至少 **2.5 GiB** 可用空间。下载 ZIP 和校验文件，校验后通过 SCP 传到 UNO Q，在板上解压到新目录。若已接舵机，先扶稳小鸭并确认卸力。停止正在运行的 App，以 `arduino` 用户按包内 `INSTALL.txt` 执行 `bash install.sh`。脚本会配置 2 Mbps Bridge、设置开机自启并启动 App。完成后直接做第 4 步的验收。参考系统上，包传到板子后即可断开公网完成安装。账号绑定和云端语音需要互联网。
+完成 UNO Q 的初始设置，通过 Wi-Fi SSH 登录官方 Debian 13 ARM64 系统。参考首装环境预留至少 **2.5 GiB** 可用空间。下载 ZIP 和校验文件，校验后通过 SCP 传到 UNO Q，在板上解压到新目录。若已接舵机，先扶稳小鸭并确认卸力。停止正在运行的 App，以 `arduino` 用户按包内 `INSTALL.txt` 执行 `bash install.sh`。脚本会配置 2 Mbps Bridge、默认开启 SSH / Network Mode（如需关闭可加 `--disable-ssh`，保留原状可加 `--keep-ssh`）、设置开机自启并启动 App。完成后直接做第 4 步的验收。参考系统上，包传到板子后即可断开公网完成安装。账号绑定和云端语音需要互联网。
 
-全量包是应用及依赖安装包，不会重刷系统。解压目录与 App 安装目录不同：0.3.7 固定安装到 `/var/lib/arduino-app-cli/releases/xgoduck-ai-0-3-7-unoq`。该目录已存在时，只有其中的 `.xgoduck-full-install.sha256` 与当前包内 `.ard` 的 SHA-256 完全相同，安装器才会复用；单独安装过同版本 `.ard` 或同版本重新打包后，也可能不满足这一条件。保留已核实可用的安装，或按明确的重装要求处理旧目录及数据后再安装。不要手工伪造收据或直接覆盖目录。[全量包说明](docs/full-install.txt)
+全量包是应用及依赖安装包，不会重刷系统。解压目录与 App 安装目录不同：0.3.11 固定安装到 `/var/lib/arduino-app-cli/releases/xgoduck-ai-0-3-11-unoq`。该目录已存在时，只有其中的 `.xgoduck-full-install.sha256` 与当前包内 `.ard` 的 SHA-256 完全相同，安装器才会复用；单独安装过同版本 `.ard` 或同版本重新打包后，也可能不满足这一条件。保留已核实可用的安装，或按明确的重装要求处理旧目录及数据后再安装。不要手工伪造收据或直接覆盖目录。[全量包说明](docs/full-install.txt)
 
 需要迁回旧配置时，先按更新流程保存同一只鸭子的持久数据。全量安装器结束后，停止新 App 和 `xgoduck-ai-hardware.service`，迁回配置并保留权限及归属，然后启动硬件服务和新 App，再进行验收。[数据迁移和回退](docs/deployment.md#更新与回退)
 
@@ -150,7 +162,7 @@ sha256sum -c xgoduck-ai-unoq.ard.sha256 && \
 3. 已接舵机时，先让我扶稳小鸭并确认卸力。更新时停止旧 App，记下默认 App 和旧目录，备份旧 App 及 data/。
    保留旧 App 用于回退。.ard 和源码 ZIP 装到独立目录，在两个 App 都停止时迁移这只鸭子的持久配置。
    全量包会自动启动，涉及旧数据时按第 4 项停服后迁移；已有目标目录时先处理安装冲突。
-   保留 IMU 标定、舵机中位记录、设备身份、绑定、区域和手柄配置。按 docs/deployment.md 的「更新与回退」
+   保留 IMU 标定、舵机中位记录、设备身份、绑定、区域、外观与模型选择（robot_profile.json）和手柄配置。按 docs/deployment.md 的「更新与回退」
    处理历史零位文件，跳过旧 .cache、data/native/ 和运行时 socket。确认其他 App 可停止并停妥，再运行安装器
    或改共享 Router。第 4～6 项只做所选的安装路线。
 
@@ -217,7 +229,8 @@ sha256sum -c xgoduck-ai-unoq.ard.sha256 && \
    启动失败先查 App、Router 和硬件服务日志。若需回退，停止新 App，按 docs/deployment.md 从旧目录
    恢复硬件服务和默认项，再启动旧 App，保留备份。汇报所用安装包、校验结果、版本、实际目录和验收结果。
    给出重启后确认的板子 IP、驾驶舱地址 http://<板子IP>/ 和控制页地址 http://<板子IP>:9527/，用实际 IP 替换占位符。
-   安装成功后提醒我按 README 完成第 5～8 步。依次设置舵机编号、组装、统一标定 15 个舵机、单独标定 30 号颈部舵机、
+   安装成功后提醒我按 README 完成第 5～8 步。依次设置舵机编号、组装，按当前外观完成舵机标定
+   （XGO-Duck 坐姿统一标定 15 个舵机并单独标定 30 号颈部舵机；XGO-BD 切换为 XGO-BD 外观后使用单舵机标定依次校准全部 15 个舵机）、
    标定 IMU，再检查默认姿势，最后绑定账号并选择智能体。已完成的步骤跳过，告诉我下一项。
 ```
 
@@ -235,13 +248,20 @@ sha256sum -c xgoduck-ai-unoq.ard.sha256 && \
 
 每次只接一个舵机，按安装位置设置 ID，核对后贴上编号标签。[舵机设置图解](https://wiki.xgorobot.com/xgo/kb/xgo-duck/duck-guide-05)
 
-## 6. 组装 XGO Duck
+## 6. 组装 XGO-Duck / XGO-BD
 
-按装配图核对舵机编号和安装方向，装好机身并连接音视频设备。[整机装配与接线图解](https://wiki.xgorobot.com/xgo/kb/xgo-duck/duck-guide-06)
+按装配图核对舵机编号和安装方向，装好机身并连接音视频设备。如果组装的是 **XGO-BD** 外观，上电后请先在网页顶部将外观切换为 **XGO-BD**，再进行后续标定与试走。[整机装配与接线图解](https://wiki.xgorobot.com/xgo/kb/xgo-duck/duck-guide-06)
 
 ## 7. IMU 标定和舵机标定
 
-按标定页提示校准舵机和 IMU，确认默认姿势正确后再试走。[标定与首次行走指南](https://wiki.xgorobot.com/xgo/kb/xgo-duck/duck-guide-07)
+打开控制调试中心的标定页（`http://<板子IP>:9527/calibrate.html`），按当前机型完成舵机和 IMU 标定，确认默认姿势正确后再试走。[标定与首次行走指南](https://wiki.xgorobot.com/xgo/kb/xgo-duck/duck-guide-07)
+
+- **XGO-Duck**：按页面顺序完成 `01 舵机中位标定`（坐姿统一标定 15 个舵机）→ `02 单独标定 30 号颈部舵机` → `03 IMU 标定` → `04 检查默认姿势`。若个别关节站姿仍有偏差，可展开底部的「单舵机标定」微调对应关节。
+- **XGO-BD（单舵机标定说明）**：
+  1. 先在页面右上角将「外观与模型」切换为 **XGO-BD**。由于 XGO-BD 的外壳结构与 XGO-Duck 坐姿靠位不同，标定页会自动隐藏「坐姿统一标定」和「单独标定 30 号颈部舵机」，并将 **01 单舵机标定** 展示在最上方。
+  2. 确认所有舵机已卸力并扶稳机身，在下拉列表中依次选择全部 15 个舵机（建议顺序：**左腿 10–14 → 右腿 20–24 → 头颈与嘴部 30–34**）。
+  3. 对照页面给出的实拍位置图与中位图例（橙黄色标出当前关节，将其手动对齐到**绿色虚线**，红色为偏离示意），点击「设置 XX 号舵机中位」。标定后该舵机会在列表中标记 `✓` 并保持中位，顶部同步统计 `本次已标定 X / 15`；直接选下一个舵机继续即可（如需重调已上力的关节，先点击「全部卸力」）。
+  4. 15 个舵机全部标定完成后，点击一次「全部卸力」，再依次完成下方的 **02 IMU 标定** 和 **03 检查默认姿势**，确认站姿与参考一致后再试走。
 
 ## 8. 绑定账号，选择智能体
 

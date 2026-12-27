@@ -10,8 +10,10 @@ from unittest.mock import Mock, patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'python'))
 
+from controller import Controller
 from motion_calibration import AppController
 from standing_imu import ImuCorrection, disable, estimate, load, save
+import wire
 from wire import ALL_MASK, COMMAND, DISARM, Feedback
 
 
@@ -353,6 +355,152 @@ class ImuCalibrationTest(unittest.TestCase):
                 patch.object(app.stop_event, 'wait', side_effect=advance):
             job['target'](*job['args'])
         return rounds
+
+    def test_cod_wire_protocol_round_trip(self):
+        req = wire.encode_imu_cod(wire.IMU_COD_APPLY, seq=7, gains=(8613, 10085, 13216))
+        self.assertEqual(len(req), 14)
+        raw = wire.IMU_COD_PACKET.pack(
+            b'DCI1', 1, wire.IMU_COD_APPLY, 1, 0, 1, 0, 0x7C, 0, 8, 3, 1, 0,
+            bytes.fromhex('40a4498ce1d9'), 1473, 8613, 10085, 13216, 7,
+        )
+        pkt = wire.decode_imu_cod(raw)
+        self.assertEqual(pkt['usid'], '40a4498ce1d9')
+        self.assertEqual(pkt['gains'], [8613, 10085, 13216])
+        self.assertTrue(pkt['cod_applied'])
+        self.assertEqual(pkt['fw_ver'], '8.3.1')
+        self.assertEqual(pkt['cod_ms'], 1473)
+
+    def test_cod_detection_for_legacy_board_swap_and_auto_apply(self):
+        class FakeCodMcu:
+            def __init__(self, usid_hex='40a4498ce1d9'):
+                self.usid = bytes.fromhex(usid_hex)
+                self.applied = False
+                self.gains = [0, 0, 0]
+                self.ops = []
+
+            def __call__(self, payload, timeout):
+                _, op, _, seq, g0, g1, g2 = wire.IMU_COD_REQUEST.unpack(payload)
+                self.ops.append((op, (g0, g1, g2)))
+                if op == wire.IMU_COD_APPLY:
+                    self.applied = True
+                    self.gains = [g0, g1, g2]
+                return wire.IMU_COD_PACKET.pack(
+                    b'DCI1', 1, op, 1, 0, int(self.applied), 0, 0x7C, 0, 8, 3, 1, 0,
+                    self.usid, 0, *self.gains, seq,
+                )
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'imu-calibration.json'
+            # 1) Legacy v2 record (no 'cod' field) -> cod_needed=True, reason='missing', no auto-apply.
+            legacy = estimate(samples())
+            save(path, legacy)
+            mcu = FakeCodMcu('40a4498ce1d9')
+            app = Controller(Mock(), imu_calibration_path=path, cod_client=mcu)
+            self.supply_feedback(app, (0.01, [0., 0., -9.8], [1., 2., 3.]))
+            app._sync_imu_cod_bg()
+            st = app.status()['imu_calibration']
+            self.assertTrue(st['calibrated'])
+            self.assertTrue(st['cod_supported'])
+            self.assertTrue(st['cod_needed'])
+            self.assertEqual(st['cod_reason'], 'missing')
+            self.assertFalse(st['cod_applied'])
+            self.assertEqual([op for op, _ in mcu.ops], [wire.IMU_COD_STATUS])
+
+            # 2) Record with matching USID -> auto-applies saved gains via 0xAA, cod_needed=False.
+            legacy['cod'] = {'gains': [8613, 10085, 13216], 'usid': '40a4498ce1d9', 'status': 0}
+            save(path, legacy)
+            mcu2 = FakeCodMcu('40a4498ce1d9')
+            app2 = Controller(Mock(), imu_calibration_path=path, cod_client=mcu2)
+            self.supply_feedback(app2, (0.01, [0., 0., -9.8], [1., 2., 3.]))
+            app2._sync_imu_cod_bg()
+            st2 = app2.status()['imu_calibration']
+            self.assertFalse(st2['cod_needed'])
+            self.assertIsNone(st2['cod_reason'])
+            self.assertTrue(st2['cod_applied'])
+            self.assertIn((wire.IMU_COD_APPLY, (8613, 10085, 13216)), mcu2.ops)
+
+            # 3) Swapped expansion board (different USID) -> cod_needed=True, reason='board_changed', never applies old gains.
+            mcu3 = FakeCodMcu('112233445566')
+            app3 = Controller(Mock(), imu_calibration_path=path, cod_client=mcu3)
+            self.supply_feedback(app3, (0.01, [0., 0., -9.8], [1., 2., 3.]))
+            app3._sync_imu_cod_bg()
+            st3 = app3.status()['imu_calibration']
+            self.assertTrue(st3['cod_needed'])
+            self.assertEqual(st3['cod_reason'], 'board_changed')
+            self.assertFalse(st3['cod_applied'])
+            self.assertEqual([op for op, _ in mcu3.ops], [wire.IMU_COD_STATUS])
+
+    def test_calibration_runs_cod_retries_vibration_and_persists_gains(self):
+        class VibrationThenPassCodMcu:
+            def __init__(self):
+                self.usid = bytes.fromhex('40a4498ce1d9')
+                self.run_count = 0
+                self.applied = False
+                self.gains = [0, 0, 0]
+                self.status_byte = 0xFF
+                self.pending_polls = 0
+
+            def __call__(self, payload, timeout):
+                _, op, _, seq, *_ = wire.IMU_COD_REQUEST.unpack(payload)
+                if op == wire.IMU_COD_RUN:
+                    self.run_count += 1
+                    self.pending_polls = 1
+                    return wire.IMU_COD_PACKET.pack(
+                        b'DCI1', 1, op, 0, 1, int(self.applied), self.status_byte, 0x7C, 0, 8, 3, 1, 0,
+                        self.usid, 0, *self.gains, seq,
+                    )
+                if self.pending_polls > 0:
+                    self.pending_polls -= 1
+                    if self.run_count == 1:
+                        self.status_byte = 0x08  # Accel_Check vibration fail on first try.
+                        ok = 0
+                    else:
+                        self.status_byte = 0x00
+                        self.applied = True
+                        self.gains = [8613, 10085, 13216]
+                        ok = 1
+                    return wire.IMU_COD_PACKET.pack(
+                        b'DCI1', 1, wire.IMU_COD_RUN, ok, 0, int(self.applied), self.status_byte,
+                        0x7C, 0, 8, 3, 1, 0, self.usid, 1473, *self.gains, seq,
+                    )
+                return wire.IMU_COD_PACKET.pack(
+                    b'DCI1', 1, op, 1, 0, int(self.applied), self.status_byte,
+                    0x7C, 0, 8, 3, 1, 0, self.usid, 1473, *self.gains, seq,
+                )
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'imu-calibration.json'
+            mcu = VibrationThenPassCodMcu()
+            app = Controller(Mock(), imu_calibration_path=path, cod_client=mcu)
+            self.supply_feedback(app, (0.01, [0., 0., -9.8], [1., 2., 3.]))
+            job = self.start_job(app)
+            self.run_worker(app, job, lambda _round, _frame: ([0.1, -0.2, -9.7], [0.2, 1.9, 0.5]))
+            st = app.status()['imu_calibration']
+            self.assertEqual(mcu.run_count, 2)
+            self.assertEqual(st['state'], 'saved')
+            self.assertTrue(st['calibrated'])
+            self.assertTrue(st['cod_applied'])
+            self.assertFalse(st['cod_needed'])
+            self.assertEqual(st['cod']['gains'], [8613, 10085, 13216])
+            self.assertEqual(st['cod']['usid'], '40a4498ce1d9')
+            saved = load(path)
+            self.assertEqual(saved['cod']['gains'], [8613, 10085, 13216])
+
+    def test_old_firmware_without_cod_rpc_calibrates_normally_without_warning(self):
+        def missing_rpc(_payload, _timeout):
+            raise RuntimeError("Request 'duck_imu_cod' failed: method duck_imu_cod not available (2)")
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'imu-calibration.json'
+            app = Controller(Mock(), imu_calibration_path=path, cod_client=missing_rpc)
+            self.supply_feedback(app, (0.01, [0., 0., -9.8], [1., 2., 3.]))
+            job = self.start_job(app)
+            self.run_worker(app, job, lambda _round, _frame: ([0., 0., -9.8], [0., 0., 0.]))
+            st = app.status()['imu_calibration']
+            self.assertEqual(st['state'], 'saved')
+            self.assertFalse(st['cod_supported'])
+            self.assertFalse(st['cod_needed'])
+            self.assertIsNone(st['cod'])
 
     @staticmethod
     def supply_feedback(app, row):

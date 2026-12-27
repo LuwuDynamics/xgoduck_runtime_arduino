@@ -5,11 +5,13 @@ Open **Settings → Gamepad** in Duck Cockpit. The panel follows the cockpit lan
 1. Put an Xbox Bluetooth controller or Switch Pro controller into pairing mode.
 2. Select **Scan for controllers**. The scan stops after 30 seconds.
 3. Select **Pair & connect** beside the intended controller. Existing pairings offer **Connect**, **Disconnect**, and **Forget**.
-4. Wait for **Input ready**. Center both sticks, release all buttons, and select **Enable gamepad control**.
+4. Release both sticks and all buttons. A single paired and trusted Bluetooth gamepad automatically takes control after 350 ms of neutral input while Duck is idle and disarmed. No browser is required. Use **Cancel auto-enable** to keep web control or **Disable & torque off** to stop. To resume on the same connection, select **Enable gamepad control**.
+
+At startup Duck allows the controller to reconnect first. If there is exactly one paired and trusted gamepad, Duck also tries to reconnect it during the first 45 seconds. No new device is paired automatically. USB controllers, multiple inputs and controllers whose Bluetooth identity cannot be verified still require manual selection and enablement.
 
 Pairing and enabling the input source do not arm motors. Default buttons are Menu/Start for walk, the bottom face button (Xbox A) for default pose, and the right face button (Xbox B) for torque off. Move sticks directly; no LB modifier is required. Centering the sticks zeros movement. In ordinary walking, left Y maps to forward 0.2 / backward 0.18 m/s, left X to strafe ±0.3 m/s, and right X to yaw ±1.0 rad/s. In Roller mode the ranges are forward/backward ±0.4 m/s, strafe 0 and yaw ±0.25 rad/s. The input deadzone is 14% and remaining travel is rescaled to full range.
 
-While gamepad control is enabled, periodic browser movement messages are ignored. Explicit browser mode controls and Torque off remain available. A disconnected/replaced gamepad, stale input snapshot, or failed worker connection disarms and releases the input source. Reconnection requires explicitly enabling control again. Calibration and servo setup release gamepad ownership.
+While gamepad control is enabled, periodic browser movement messages are ignored. Explicit browser mode controls and Torque off remain available. A disconnected/replaced gamepad, stale input snapshot, or failed worker connection disarms and releases the input source. A new trusted Bluetooth connection must pass the same neutral check again. Calibration and servo setup release gamepad ownership.
 
 ## Button binding
 
@@ -25,7 +27,7 @@ Mappings are saved atomically in `data/gamepad-bindings.json` and survive app an
 ## Architecture and installation
 
 - `tools/gamepad/server.py`: system service using BlueZ D-Bus for scanning/pairing, with a pairing agent authorized only for the controller explicitly selected in the page. It is not the system default agent.
-- `tools/gamepad/input_reader.py`: standard Linux evdev input, requiring both sticks and face buttons. Keyboard and audio-device input nodes are excluded. Device state is sampled using ioctls so dropped input events are resynchronized.
+- `tools/gamepad/input_reader.py`: SDL2 (GameController + HIDAPI) with Linux evdev fallback, requiring both sticks and face buttons. Keyboard, mouse, and IMU sensor nodes are excluded. `backend.step()` runs outside the snapshot lock so slow Bluetooth/HIDAPI handshakes never stall status/input queries; when the kernel `hid-nintendo` module is loaded, SDL2 Switch HIDAPI is disabled automatically so the kernel driver owns Switch controllers. For Switch Pro devices that report centre in the raw Bluetooth packets while the kernel maps the right stick to approximately half travel left and down, the reader uses the same device’s read-only HID reports for the right stick. It keeps the 14% deadzone and drops the input if the corrected stream stalls.
 - `python/gamepad.py`: firmware API and 20 Hz input worker. This does not change the 100 Hz servo loop, 50 Hz policy loop, or 2 Mbps Bridge link.
 - The privileged worker exposes only `data/gamepad.sock` (root:arduino, 0660), not a network port. Browser mutations require same-origin requests with `X-Duck-Gamepad: 1`.
 
@@ -48,7 +50,7 @@ Remotes named `Unitree-*` offer **Connect BLE**. `Unitree-35630A` was verified w
 
 ## Compatibility
 
-Xbox support requires a Bluetooth-capable controller; older proprietary Xbox Wireless models require a suitable receiver and driver. Input mappings follow Linux gamepad button positions, not Nintendo's printed A/B labels. Switch Pro requires `hid-nintendo`; the stock kernel on this board initially had `CONFIG_HID_NINTENDO` disabled. The Linux v7.0 driver has now been compiled against `7.0.0-g122c2c22d838` and loaded successfully. To reproduce the installation on a matching Linux 7.0 system, run `sudo sh tools/gamepad/install-nintendo-driver.sh`; the installer verifies pinned upstream source checksums. Separate Joy-Cons are not combined into a two-stick controller by this service. Third-party controllers work if Linux exposes the standard two-stick gamepad input capabilities.
+Xbox support requires a Bluetooth-capable controller; older proprietary Xbox Wireless models require a suitable receiver and driver. Input mappings follow Linux gamepad button positions, not Nintendo's printed A/B labels. Switch Pro requires `hid-nintendo`; the stock UNO Q Linux 7.0 kernel disables `CONFIG_HID_NINTENDO`. `tools/install-ai-support.sh` now installs `libsdl2-2.0-0` and automatically builds/loads `hid-nintendo` on Linux `7.0.*` using the checksum-verified vendored sources in `tools/gamepad/nintendo/` (no GitHub download required) whenever matching `linux-headers-$(uname -r)`, `make`, and `gcc` are available. To install or rebuild it manually on a matching Linux 7.0 system, run `sudo apt-get install -y "linux-headers-$(uname -r)" make gcc` followed by `sudo sh tools/gamepad/install-nintendo-driver.sh`. Separate Joy-Cons are not combined into a two-stick controller by this service. Third-party controllers work if Linux exposes the standard two-stick gamepad input capabilities.
 
 Driver source: Linux v7.0 `drivers/hid/hid-nintendo.c` and `hid-ids.h` from https://github.com/torvalds/linux/tree/v7.0/drivers/hid . Compile against the exact running kernel headers; a kernel upgrade requires rebuilding the module. Do not force-load a mismatched module.
 

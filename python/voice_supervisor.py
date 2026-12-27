@@ -43,11 +43,10 @@ class VoiceSupervisor:
         env['DUCK_NATIVE_LIB_DIR'] = str(native / 'lib')
         process = subprocess.Popen([sys.executable, '-u', str(Path(__file__).with_name('voice_process.py'))],
                                    env=env, start_new_session=True)
-        # Keep wakeword/voice strictly below the 50 Hz balance control loop and off core 0-1.
-        try:
-            os.setpriority(os.PRIO_PROCESS, process.pid, 19)
-        except OSError:
-            pass
+        # Keep wakeword/voice strictly off core 0 (50 Hz policy) and core 1 (Bridge/WebUI).
+        # Run at nice=0 on isolated cores 2..3 so zero-GIL C audio I/O threads are never
+        # preempted by host daemons, while heavy WakeWord/DTLN threads lower their own TID
+        # to nice=10 inside voice_process.
         voice_cpus = None
         try:
             cpus = sorted(self._available_cpus if self._available_cpus is not None else os.sched_getaffinity(0))
@@ -59,9 +58,17 @@ class VoiceSupervisor:
                 os.sched_setaffinity(process.pid, voice_cpus)
         except (AttributeError, OSError):
             pass
+        # On 1-core fallback hosts where CPU isolation is unavailable, keep nice=19.
+        proc_nice = 0
+        if not voice_cpus:
+            try:
+                os.setpriority(os.PRIO_PROCESS, process.pid, 19)
+                proc_nice = 19
+            except OSError:
+                pass
         with self.lock:
             self.process = process
-        print(f'[supervisor] voice PID {process.pid} (nice=19, cpus={sorted(voice_cpus) if voice_cpus else "all"})',
+        print(f'[supervisor] voice PID {process.pid} (nice={proc_nice}, cpus={sorted(voice_cpus) if voice_cpus else "all"})',
               flush=True)
         return process
 
@@ -111,6 +118,12 @@ class VoiceSupervisor:
             return dict(base, **request(self.voice_port, self.token, '/status', timeout=.4))
         except (OSError, ValueError) as exc:
             return dict(base, state='starting' if base['running'] else 'unavailable', error=str(exc))
+
+    def ping(self, _body=None):
+        try:
+            return request(self.voice_port, self.token, '/ping', {}, timeout=4.0)
+        except (OSError, ValueError) as exc:
+            return dict(ok=False, error=str(exc))
 
     def call(self, path, body=None):
         return request(self.voice_port, self.token, path, body, timeout=2)

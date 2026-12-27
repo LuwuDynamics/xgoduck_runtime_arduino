@@ -35,8 +35,9 @@ void receiveCal() {}
 void receiveServo() {}
 void readTof() {}
 bool receiveStartupIp(int, int, int, int) { return true; }
+void handleImuCod() {}
 const std::set<std::string> expected = {
-    "duck_command", "duck_cal", "duck_servo", "duck_tof", "duck_show_ip"
+    "duck_command", "duck_cal", "duck_servo", "duck_tof", "duck_show_ip", "duck_imu_cod"
 };
 struct Reply {
     bool ok;

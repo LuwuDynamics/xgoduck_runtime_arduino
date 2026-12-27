@@ -17,6 +17,9 @@ CAL_REPLY = struct.Struct('<4sIBB')
 SERVO = struct.Struct('<4sBBBBBBH')
 RAW = struct.Struct('<4sHH15H')
 SERVO_REPLY = struct.Struct('<4sBBBBHHBB')
+IMU_COD_REQUEST = struct.Struct('<4sBBH3H')
+IMU_COD_PACKET = struct.Struct('<4sBBBBBBBB3BB6sH3HH')
+IMU_COD_STATUS, IMU_COD_RUN, IMU_COD_APPLY = range(3)
 ALL_MASK = 0x7fff  # hardware order: 10..14,20..24,30..34
 IMU_STALE_S = 0.5  # Mirrored by protocol.h IMU_STALE_US.
 DISARM, ARM, POLICY, HOLD = range(4)
@@ -58,6 +61,8 @@ assert CAL_REPLY.size == 10
 assert SERVO.size == 12
 assert RAW.size == 38
 assert SERVO_REPLY.size == 14
+assert IMU_COD_REQUEST.size == 14
+assert IMU_COD_PACKET.size == 32
 
 @dataclass(frozen=True)
 class Feedback:
@@ -293,6 +298,36 @@ def decode_servo_reply(data):
     return {'op': x[1], 'target_id': x[2], 'ok': bool(x[3]),
             'raw_pos': None if (x[1] == SERVO_READ and (x[4] & 1)) else x[5],
             'center_pos': x[6], 'kp': x[7], 'kd': x[8]}
+
+def encode_imu_cod(op, seq=0, gains=(0, 0, 0)):
+    if op not in (IMU_COD_STATUS, IMU_COD_RUN, IMU_COD_APPLY):
+        raise ValueError('invalid IMU COD op')
+    if (not isinstance(gains, (list, tuple)) or len(gains) != 3 or
+            any(type(v) is not int or not 0 <= v <= 0xffff for v in gains)):
+        raise ValueError('IMU COD gains must be three uint16 integers')
+    return IMU_COD_REQUEST.pack(b'DCQ1', op, 0, seq & 0xffff, *gains)
+
+
+def decode_imu_cod(data):
+    if not isinstance(data, (bytes, bytearray)) or len(data) != IMU_COD_PACKET.size:
+        raise ValueError('expected 32-byte IMU COD packet')
+    x = IMU_COD_PACKET.unpack(data)
+    if x[0] != b'DCI1' or x[1] != 1 or x[2] not in (IMU_COD_STATUS, IMU_COD_RUN, IMU_COD_APPLY):
+        raise ValueError('invalid IMU COD ABI')
+    return {
+        'op': x[2],
+        'ok': bool(x[3]),
+        'busy': bool(x[4]),
+        'cod_applied': bool(x[5]),
+        'cod_status': x[6],
+        'rev_id': x[7],
+        'fw_ver': f'{x[9]}.{x[10]}.{x[11]}',
+        'usid': x[13].hex(),
+        'cod_ms': x[14],
+        'gains': [x[15], x[16], x[17]],
+        'seq': x[18],
+    }
+
 
 def elapsed_us(now, before):
     return (now-before) & 0xffffffff

@@ -32,8 +32,14 @@
   },
   "joint_reference_photos": {
     "source": "User-supplied calibration photographs",
-    "12": {"side": "left", "asset": "assets/cal-photo-12.jpg"},
-    "22": {"side": "right", "asset": "assets/cal-photo-22.jpg"}
+    "12": {
+      "side": "left",
+      "asset": "assets/cal-photo-12.jpg"
+    },
+    "22": {
+      "side": "right",
+      "asset": "assets/cal-photo-22.jpg"
+    }
   },
   "calibration_guide": "https://www.xgorobot.com/duck-developer-guide/07-calibration-control.html",
   "urdf": {
@@ -79,9 +85,9 @@
     34
   ],
   "sha256": {
-    "assets/calibrate.html": "52a45290c09d7bcd2bfce2253e5df7777e070115ced7f587fd54972675907d3d",
-    "assets/calibrate.js": "88c66b7b37d3c0474a8426d6b1d21fae8c59d2c7c758190ff397ac4979d543eb",
-    "assets/calibrate.css": "403fc69cb822e2daf002473237d4198db7d447f75a3db9f6582a5e3b5fde6471",
+    "assets/calibrate.html": "9904d200c6ce22e27d2160da3bb51e174dc5b239c58c0199efd271fa73994f5b",
+    "assets/calibrate.js": "01a24ab7170d6e026438529e7db861c7fe7da2776bdea8abd189ac86c52fc178",
+    "assets/calibrate.css": "2ce6aca455c44cfa25da1e650b4dde0ec48a5e78537cb825810927b5d1e4da2b",
     "assets/imu-calibration-pose.png": "eb0415f86555cab9fb6f70d017b55aff6ad9dc6ec8e81775bac0a20177ff1da5",
     "assets/calibrate-joints.json": "78059f090b2f869203306a264dc8aef5242c71e4cbacf3a3c1acb929e1730989",
     "assets/cal-photo-head.webp": "f5462e5783a75c89bcfa83109d11d281164de49df29e01a6811064342b591909",

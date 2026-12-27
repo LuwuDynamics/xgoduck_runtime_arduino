@@ -47,6 +47,54 @@ def check_standing(acc):
     return norm
 
 
+def validate_cod(cod):
+    if cod is None:
+        return None
+    if not isinstance(cod, dict):
+        raise ValueError('Invalid IMU COD record')
+    gains = cod.get('gains')
+    if (not isinstance(gains, (list, tuple)) or len(gains) != 3 or
+            any(type(v) is not int or not 0 <= v <= 0xffff for v in gains)):
+        raise ValueError('Invalid IMU COD gyro gains')
+    usid = cod.get('usid')
+    if usid is not None:
+        if not isinstance(usid, str) or len(usid) != 12:
+            raise ValueError('Invalid IMU USID')
+        try:
+            bytes.fromhex(usid)
+        except ValueError as exc:
+            raise ValueError('Invalid IMU USID') from exc
+        usid = usid.lower()
+    status = cod.get('status', 0)
+    if type(status) is not int or status != 0:
+        raise ValueError('Invalid IMU COD status')
+    out = dict(gains=[int(v) for v in gains], usid=usid, status=0)
+    for key in ('cod_ms', 'rev_id', 'fw_ver'):
+        if key in cod and cod[key] is not None:
+            out[key] = cod[key]
+    return out
+
+
+def extract_cod(record):
+    if not isinstance(record, dict) or record.get('cod') is None:
+        return None
+    return validate_cod(record['cod'])
+
+
+def cod_needs_calibration(record, mcu_cod):
+    """Determine if a calibrated robot still needs QMI8658A COD gyro sensitivity calibration."""
+    if not mcu_cod or not record:
+        return False, None
+    saved = extract_cod(record)
+    if saved is None:
+        return True, 'missing'
+    hw_usid = (mcu_cod.get('usid') or '').lower()
+    saved_usid = (saved.get('usid') or '').lower()
+    if hw_usid and hw_usid != '000000000000' and saved_usid and saved_usid != hw_usid:
+        return True, 'board_changed'
+    return False, None
+
+
 class ImuCorrection:
     def __init__(self, record):
         if (not isinstance(record, dict) or type(record.get('version')) is not int
@@ -58,6 +106,7 @@ class ImuCorrection:
         self.zero = vector(record['gyro_zero_dps'])
         if max(abs(v) for v in self.zero) > MAX_GYRO_ZERO_DPS:
             raise ValueError(GYRO_ZERO_ERROR)
+        self.cod = validate_cod(record.get('cod'))
 
     def apply(self, acc, gyro):
         return ([v+offset for v, offset in zip(acc, self.offset)],

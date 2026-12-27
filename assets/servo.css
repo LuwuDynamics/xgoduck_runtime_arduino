@@ -41,14 +41,54 @@
 .protection-threshold { text-align: right; font-variant-numeric: tabular-nums; }
 .protection-readings td.protection-threshold { color: #8ce2cc; }
 .protection-badge {
-  display: inline-block;
-  padding: 2px 7px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
   border-radius: 999px;
   font-size: 12px;
+  line-height: 1.4;
   white-space: nowrap;
 }
-.protection-badge[data-protection-state="enabled"] { color: #8ce2cc; background: #183b3a; }
-.protection-badge[data-protection-state="disabled"] { color: #c1cddd; background: #243345; }
+button.protection-toggle {
+  border: 1px solid transparent;
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease, opacity 0.15s ease;
+}
+button.protection-toggle::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  flex-shrink: 0;
+}
+.protection-badge[data-protection-state="enabled"] {
+  color: #8ce2cc;
+  background: #183b3a;
+  border-color: #2f6c69;
+}
+button.protection-toggle[data-protection-state="enabled"]:hover:not(:disabled) {
+  background: #214e4c;
+  border-color: #8ce2cc;
+}
+.protection-badge[data-protection-state="disabled"] {
+  color: #c1cddd;
+  background: #243345;
+  border-color: #3c546e;
+}
+button.protection-toggle[data-protection-state="disabled"]:hover:not(:disabled) {
+  background: #2f435b;
+  border-color: #9cafc3;
+}
+button.protection-toggle:focus-visible {
+  outline: 2px solid #8ce2cc;
+  outline-offset: 2px;
+}
+button.protection-toggle:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
 .protection-readings [data-protection-state="unread"] { color: #f4c373; }
 #protection-message:empty { display: none; }
 .servo-gains{margin-top:4px;padding:12px;border:1px solid #26384b;border-radius:10px;background:#0e1924}
@@ -117,7 +157,11 @@
   .selection-heading { padding-top: 12px; border-top: 1px solid #304252; }
 }
 @media (max-width: 560px) {
-  .protection-readings th, .protection-readings td { padding-inline: 6px; }
+  .protection-readings th, .protection-readings td { padding-inline: 5px; }
+  .protection-badge { padding: 2px 6px; gap: 4px; font-size: 11.5px; }
+}
+@media (max-width: 360px) {
+  button.protection-toggle::before { display: none; }
 }
 
 #midpoint-settings, #joint-pose-guide { padding: 0; margin: 8px 0 0; background: transparent; border: 0; }

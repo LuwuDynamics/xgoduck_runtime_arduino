@@ -7,6 +7,8 @@ import time
 ACTIVE = ('active', 'activating', 'reloading')
 MEDIA_CLASSES = ('01', '0e')  # USB Audio and Video interfaces.
 MEDIA_WAIT_S = 5.0
+INITIAL_HOST_WAIT_S = 1.5
+RESET_SETTLE_S = 0.5
 POLL_S = 0.1
 
 
@@ -26,8 +28,8 @@ class StartupUSB:
             return
         raise ValueError('USB role is not ready. Stop the App and rerun tools/install-ai-support.sh over Wi-Fi/SSH.')
 
-    def _media_present(self):
-        deadline = time.monotonic() + MEDIA_WAIT_S
+    def _media_present(self, timeout=MEDIA_WAIT_S):
+        deadline = time.monotonic() + timeout
         controller = self.usb.path.parent.name
         while True:
             for path in self.sysfs.glob('bus/usb/devices/*/bInterfaceClass'):
@@ -48,8 +50,9 @@ class StartupUSB:
             if not status['available']:
                 raise ValueError('USB role control is unavailable.')
             try:
-                host_ready = status['host'] and self._adb_quiet()
-                if host_ready and self._media_present():
+                was_host = bool(status['host'])
+                host_ready = was_host and self._adb_quiet()
+                if host_ready and self._media_present(timeout=INITIAL_HOST_WAIT_S):
                     self.usb.gadget.stop_monitor()
                     return 'Host (USB audio or video detected)'
 
@@ -62,9 +65,21 @@ class StartupUSB:
                     if running:
                         self.run(['systemctl', 'stop', 'arduino-router.service'], check=True,
                                  capture_output=True, text=True, timeout=5)
-                    if not host_ready:
+                    if was_host:
+                        if not host_ready:
+                            self.usb.set_host(True)
+                            if self._media_present(timeout=INITIAL_HOST_WAIT_S):
+                                prepared = True
+                                return 'Host (USB audio or video detected)'
+                        # Controller booted already in Host mode with no media enumerated;
+                        # bounce through Device -> Host once to reset a wedged hub/PHY.
+                        self.usb.reset_host(RESET_SETTLE_S)
+                        if self._media_present(timeout=MEDIA_WAIT_S):
+                            prepared = True
+                            return 'Host (USB audio or video detected after host reset)'
+                    else:
                         self.usb.set_host(True)
-                        if self._media_present():
+                        if self._media_present(timeout=MEDIA_WAIT_S):
                             prepared = True
                             return 'Host (USB audio or video detected)'
 

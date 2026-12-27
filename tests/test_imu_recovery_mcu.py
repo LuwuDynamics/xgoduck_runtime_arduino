@@ -21,6 +21,9 @@ static void delayMicroseconds(unsigned us) { nowUs += us; }
 enum Reading { Gravity, GyroOnly, Zero, ReadError };
 static std::vector<Reading> inputs;
 static unsigned reads = 0, resets = 0, ahbClockGatingDisables = 0, lockReads = 0;
+static unsigned codRuns = 0, codApplies = 0;
+static uint8_t mockCodStatus = 0x00;
+static uint16_t lastAppliedGains[3] = {0, 0, 0};
 struct {
     uint8_t reg = 0, registers[256] = {};
     unsigned writeCount = 0;
@@ -35,11 +38,33 @@ struct {
             if (reg == 0x60 && value == 0xb0) {
                 ++resets;
                 locked = false;
+                registers[0x01] = 0x7c;
+                registers[0x49] = 8; registers[0x4a] = 3; registers[0x4b] = 1;
+                registers[0x51] = 0x40; registers[0x52] = 0xa4;
+                registers[0x53] = 0x49; registers[0x54] = 0x8c;
+                registers[0x55] = 0xe1; registers[0x56] = 0xd9;
                 registers[0x4d] = 0x80;
                 registers[0x2d] = 0x00;
             } else if (reg == 0x0a && value == 0x12) {
-                assert(registers[0x09] == 0x80 && registers[0x0b] == 0x01);
-                ++ahbClockGatingDisables;
+                assert(registers[0x09] == 0x80 && (registers[0x0b] == 0x00 || registers[0x0b] == 0x01));
+                if (registers[0x0b] == 0x01) ++ahbClockGatingDisables;
+                registers[0x2d] |= 0x80;
+            } else if (reg == 0x0a && value == 0xa2) {
+                assert(registers[0x08] == 0x00 && registers[0x09] == 0x80);
+                ++codRuns;
+                registers[0x46] = mockCodStatus;
+                if (mockCodStatus == 0x00) {
+                    registers[0x51] = 0xa5; registers[0x52] = 0x21;
+                    registers[0x53] = 0x65; registers[0x54] = 0x27;
+                    registers[0x55] = 0xa0; registers[0x56] = 0x33;
+                }
+                registers[0x2d] |= 0x80;
+            } else if (reg == 0x0a && value == 0xaa) {
+                assert(registers[0x08] == 0x00 && registers[0x09] == 0x80);
+                ++codApplies;
+                for (int i = 0; i < 3; ++i) {
+                    lastAppliedGains[i] = (uint16_t)((uint16_t)registers[0x0b + i * 2 + 1] << 8 | registers[0x0b + i * 2]);
+                }
                 registers[0x2d] |= 0x80;
             } else if (reg == 0x0a && value == 0x00) {
                 registers[0x2d] &= (uint8_t)~0x80;
@@ -75,6 +100,11 @@ struct {
 
 #include "qmi8658.h"
 static ImuSnapshot imuSnapshot;
+static ImuCodPacket imuCodReply = {{'D','C','I','1'}, 1, 0, 0, 0, 0, 0xFF, 0, 0, {0}, 0, {0}, 0, {0}, 0};
+static ImuCodRequest imuCodReq = {};
+static bool imuCodPending = false;
+static int torqueEnabledFlag = 0;
+static int atomic_get(int *v) { return *v; }
 static int imuMu;
 static constexpr int K_FOREVER = -1;
 static void k_mutex_lock(int*, int) {}
@@ -213,6 +243,39 @@ class ImuRecoveryTest(unittest.TestCase):
         start = sketch.index('static bool imuAxesAreZero(')
         end = sketch.index('\n}\n', sketch.index('static void imuTask(', start)) + 2
         self.run_firmware(HARNESS + sketch[start:end] + SCENARIO)
+
+    def test_cod_run_apply_and_reapply_after_reset(self):
+        cod_main = r'''
+int main() {
+    Wire.registers[0] = 0x05;
+    assert(initImu());
+    assert(codRuns == 0 && codApplies == 0);
+    assert(imuCod.revId == 0x7c && imuCod.fwVer[0] == 8 && imuCod.fwVer[1] == 3 && imuCod.fwVer[2] == 1);
+    assert(imuCod.usid[0] == 0x40 && imuCod.usid[5] == 0xd9);
+    assert(imuCod.codApplied == 0 && imuCod.savedGainsValid == 0);
+
+    // Failed COD (vibration) reports status 0x08 and keeps sensors running.
+    mockCodStatus = 0x08;
+    bool ok = true;
+    assert(qmiRunCod(ok) && !ok && imuCod.codStatus == 0x08 && imuCod.codApplied == 0);
+
+    // Successful COD updates gains and marks codApplied = 1.
+    mockCodStatus = 0x00;
+    assert(qmiRunCod(ok) && ok && imuCod.codStatus == 0x00 && imuCod.codApplied == 1);
+    assert(imuCod.gains[0] == 0x21a5 && imuCod.gains[1] == 0x2765 && imuCod.gains[2] == 0x33a0);
+
+    // Soft reset inside initImu() automatically re-applies saved gains via 0xAA.
+    assert(initImu());
+    assert(codApplies == 1 && imuCod.codApplied == 1);
+    assert(lastAppliedGains[0] == 0x21a5 && lastAppliedGains[1] == 0x2765 && lastAppliedGains[2] == 0x33a0);
+
+    // Host APPLY writes arbitrary 16-bit gains via 0xAA.
+    const uint16_t custom[3] = {0x1111, 0x2222, 0x3333};
+    assert(qmiApplyGyroGains(custom, ok) && ok && codApplies == 2);
+    assert(lastAppliedGains[0] == 0x1111 && lastAppliedGains[1] == 0x2222 && lastAppliedGains[2] == 0x3333);
+}
+'''
+        self.run_firmware(HARNESS + cod_main)
 
     def test_recovered_imu_requires_fresh_disarm_then_new_arm(self):
         sketch = (ROOT / 'sketch/sketch.ino').read_text()

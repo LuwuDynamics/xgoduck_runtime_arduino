@@ -2,3 +2,4 @@ python3-dbus
 socat
 v4l-utils
 libv4l2rds0t64
+libsdl2-2.0-0

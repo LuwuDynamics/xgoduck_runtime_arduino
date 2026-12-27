@@ -87,28 +87,60 @@ def split_nmcli(line):
     return fields
 
 
+def parse_nmcli_device_ipv4(output):
+    """Extract (connected, ipv4) from `nmcli -t -f GENERAL.STATE,IP4.ADDRESS device show`."""
+    values = {parts[0]: parts[1] for line in output.splitlines()
+              if len(parts := split_nmcli(line)) >= 2}
+    state = values.get('GENERAL.STATE', '').split(' ', 1)[0]
+    connected, ipv4 = state == '100', None
+    if connected:
+        for name, value in values.items():
+            if not name.startswith('IP4.ADDRESS['):
+                continue
+            try:
+                address = IPv4Interface(value).ip
+            except ValueError:
+                continue
+            if not (address.is_unspecified or address.is_loopback or address.is_link_local
+                    or address.is_multicast or address.is_reserved):
+                ipv4 = str(address)
+                break
+    return connected, ipv4
+
+
 def wifi_device_status(interface='wlan0'):
-    """Read the active access point without triggering a scan."""
+    """Read the active access point and IPv4 address without triggering a scan."""
     status = {'type': 'wifi'}
+    env = dict(os.environ, LC_ALL=NMCLI_SSID_LOCALE, LANG=NMCLI_SSID_LOCALE)
     try:
         result = subprocess.run(
             ['nmcli', '-t', '-e', 'yes', '-f', 'IN-USE,SSID,SIGNAL', 'device', 'wifi',
              'list', 'ifname', interface, '--rescan', 'no'],
             capture_output=True, encoding='utf-8', errors='replace', check=True,
-            timeout=1, env=dict(os.environ, LC_ALL=NMCLI_SSID_LOCALE, LANG=NMCLI_SSID_LOCALE))
+            timeout=1, env=env)
+        for line in result.stdout.splitlines():
+            fields = split_nmcli(line)
+            if len(fields) != 3 or fields[0] != '*':
+                continue
+            _, ssid, strength = fields
+            if ssid:
+                status['ssid'] = ssid
+            if strength.isascii() and strength.isdecimal() and 0 <= int(strength) <= 100:
+                percent = int(strength)
+                status['signal'] = 'strong' if percent >= 80 else ('medium' if percent >= 60 else 'weak')
+            break
     except (OSError, subprocess.SubprocessError):
-        return status
-    for line in result.stdout.splitlines():
-        fields = split_nmcli(line)
-        if len(fields) != 3 or fields[0] != '*':
-            continue
-        _, ssid, strength = fields
-        if ssid:
-            status['ssid'] = ssid
-        if strength.isascii() and strength.isdecimal() and 0 <= int(strength) <= 100:
-            percent = int(strength)
-            status['signal'] = 'strong' if percent >= 80 else ('medium' if percent >= 60 else 'weak')
-        break
+        pass
+    try:
+        addr = subprocess.run(
+            ['nmcli', '-t', '-f', 'GENERAL.STATE,IP4.ADDRESS', 'device', 'show', interface],
+            capture_output=True, encoding='utf-8', errors='replace', check=True,
+            timeout=1, env=env)
+        _, ip = parse_nmcli_device_ipv4(addr.stdout)
+        if ip:
+            status['ip'] = ip
+    except (OSError, subprocess.SubprocessError):
+        pass
     return status
 
 
@@ -138,22 +170,9 @@ class Wifi:
     async def status(self):
         rc, out = await self.run(['nmcli', '-t', '-f', 'GENERAL.STATE,IP4.ADDRESS',
                                   'device', 'show', self.interface], timeout=3)
-        values = {parts[0]: parts[1] for line in out.splitlines()
-                  if len(parts := split_nmcli(line)) >= 2}
-        state = values.get('GENERAL.STATE', '').split(' ', 1)[0]
-        connected, ipv4, uuid = rc == 0 and state == '100', None, ''
+        connected, ipv4 = parse_nmcli_device_ipv4(out) if rc == 0 else (False, None)
+        uuid = ''
         if connected:
-            for name, value in values.items():
-                if not name.startswith('IP4.ADDRESS['):
-                    continue
-                try:
-                    address = IPv4Interface(value).ip
-                except ValueError:
-                    continue
-                if not (address.is_unspecified or address.is_loopback or address.is_link_local
-                        or address.is_multicast or address.is_reserved):
-                    ipv4 = str(address)
-                    break
             active_rc, active = await self.run(['nmcli', '-t', '-f', 'UUID,DEVICE',
                                                 'connection', 'show', '--active'], timeout=2)
             if active_rc == 0:

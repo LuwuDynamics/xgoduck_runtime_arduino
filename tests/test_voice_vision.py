@@ -88,6 +88,7 @@ class VisionIdentityTest(unittest.TestCase):
     def test_pending_photo_cannot_use_a_frame_from_a_reopened_camera(self):
         started = threading.Event()
         bench = Mock(frame_ready=threading.Condition(), frames=0, jpeg=None)
+        bench.orient_jpeg.side_effect = lambda jpeg, seq: jpeg
         bench.camera.poll.return_value = None
         bench.camera_start.side_effect = started.set
         vision = vision_type()(MAC, 'client', bench)
@@ -108,6 +109,7 @@ class VisionIdentityTest(unittest.TestCase):
                 bench.frames += 1
                 bench.frame_ready.notify_all()
             jpeg, image = next_photo.result(2)
+            bench.orient_jpeg.assert_called_once_with(self.jpeg, 2)
             self.assertEqual(jpeg, self.jpeg)
             self.assertEqual(image.size, (2, 2))
 

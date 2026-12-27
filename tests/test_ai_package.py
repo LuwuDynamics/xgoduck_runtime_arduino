@@ -19,7 +19,8 @@ class PackageTest(unittest.TestCase):
             root = Path(directory)
             keep = ['python/xgoduck_roulade.onnx', 'python/xgoduck_sitstand.onnx']
             for name in keep + ['python/xgoduck_roulade_clean.onnx', 'python/xgoduck_sitstand_v6.onnx',
-                                'tools/deploy_clean_roulade.py']:
+                                'tools/deploy_clean_roulade.py', 'tools/deploy_clean_getup.py',
+                                'tools/deploy_bd_profile.py']:
                 file = root / name
                 file.parent.mkdir(exist_ok=True)
                 file.touch()

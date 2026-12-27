@@ -33,9 +33,10 @@ PROTECTION_SWITCHES = {
 class AppController(Controller):
     def __init__(self, bridge, *, data_dir=None):
         data = Path(DATA if data_dir is None else data_dir)
-        super().__init__(bridge, imu_calibration_path=data / 'imu-calibration.json')
-        self.servo_parameters = ServoParameterReader(self)
         self.forward_avoidance = None
+        super().__init__(bridge, imu_calibration_path=data / 'imu-calibration.json',
+                         profile_path=data / 'robot_profile.json')
+        self.servo_parameters = ServoParameterReader(self)
         self._forward_release = set()
         self._arm_deadline = None
         self._arm_failed = False
@@ -198,8 +199,16 @@ class AppController(Controller):
                 self._record_centering((sid,))
             return reply
 
+    def _install_model_bundle_locked(self, bundle):
+        super()._install_model_bundle_locked(bundle)
+        guard = getattr(self, 'forward_avoidance', None)
+        if guard is not None:
+            self.walk_policy = GuardedWalkingPolicy(self.walk_policy, guard)
+            self.roller_policy = GuardedWalkingPolicy(self.roller_policy, guard)
+            self.policy = self.roller_policy if self.roller_mode else self.walk_policy
+
     def attach_forward_avoidance(self, guard):
-        # Installed before the controller worker starts; no live model reload.
+        # Installed before the controller worker starts; also re-applied on profile switch.
         if self.forward_avoidance is not None:
             raise ValueError('Forward avoidance is already attached')
         self.forward_avoidance = guard

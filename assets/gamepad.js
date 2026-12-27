@@ -38,7 +38,7 @@
     'Center the sticks and release all buttons before enabling control.': 'gamepadCentreFirst',
     'Exit calibration or servo setup first.': 'gamepadExitSetup',
     'Gamepad control paused for calibration or servo setup.': 'gamepadPausedForSetup',
-    'Controller disconnected. Reconnect and enable control again.': 'gamepadReconnect',
+    'Controller disconnected.': 'gamepadReconnect',
     'Gamepad service unavailable.': 'gamepadServiceUnavailable',
     'Gamepad service disconnected.': 'gamepadServiceUnavailable',
     'Gamepad service disconnected. Control stopped.': 'gamepadServiceUnavailable',
@@ -247,13 +247,16 @@
 
     renderInputs(inputs);
     $('inputDevice').disabled = working || !inputs.length || !!control.enabled;
-    setText('controlState', t(control.enabled ? 'gamepadEnabled' : 'gamepadDisabled'));
-    $('enable').disabled = working || !!control.enabled || !!control.learning || !input.connected;
-    $('disable').disabled = !online || !!busy || !control.enabled;
+    const pending = input.connected && control.auto_pending && !control.enabled;
+    setText('controlState', t(control.enabled ? 'gamepadEnabled' : pending ? 'gamepadCentering' : 'gamepadDisabled'));
+    $('enable').hidden = !!pending;
+    $('enable').disabled = working || !!control.enabled || !!pending || !!control.learning || !input.connected;
+    setText('disable', t(pending ? 'gamepadCancelAuto' : 'gamepadDisable'));
+    $('disable').disabled = !online || !!busy || (!control.enabled && !pending);
     if (input.connected) {
       const battery = input.kind === 'unitree_ble' && Number.isFinite(input.battery)
         ? ' · ' + t('gamepadBattery', {level: input.battery}) : '';
-      setText('inputStatus', t('gamepadInputReady', {name: input.name}) + battery);
+      setText('inputStatus', t(pending ? 'gamepadAutoHint' : 'gamepadInputReady', {name: input.name}) + battery);
     } else {
       setText('inputStatus', t(inputs.length ? 'gamepadSelectInput'
         : devices.some(device => device.connected) ? 'gamepadBluetoothWaiting' : 'gamepadWaiting'));
@@ -272,6 +275,7 @@
       : control.enabled ? t('gamepadDisableToBind') : feedback(control.binding_message, 'gamepadBindPrompt'));
     const recoveredConnect = bluetooth.error === CONNECT_SOCKET_ERROR && input.connected && control.enabled;
     const currentError = control.error || (recoveredConnect ? '' : bluetooth.error);
+    if (control.enabled && messages.get(actionError?.message) === 'gamepadCentreFirst') actionError = null;
     const error = actionError ? feedback(actionError.message, actionError.fallback)
       : currentError ? feedback(currentError, 'gamepadRequestFailed')
       : control.sound_error ? feedback(control.sound_error, 'duckSoundFailed') : '';

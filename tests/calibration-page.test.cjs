@@ -105,11 +105,14 @@ test('footer default pose checks feedback, waits for enable and supports compari
   assert.equal(state.enabled,false);
   await page.getByRole('link',{name:'复查舵机的中位标定'}).click();
   assert.equal(new URL(page.url()).hash,'#main-joints-title');
-  assert.ok(await page.getByRole('link',{name:'打开舵机设置'}).isVisible());
+  const zhFaq=page.locator('#finish-faq-link');
+  assert.ok(await zhFaq.isVisible());
+  assert.equal(await zhFaq.textContent(),'常见问题（Wiki）↗');
+  assert.equal(await zhFaq.getAttribute('href'),'https://wiki.xgorobot.com/xgo/kb/xgo-duck/duck-troubleshooting');
+  assert.equal(await zhFaq.getAttribute('target'),'_blank');
   await page.locator('#language').click();
-  await page.getByRole('link',{name:'Open Servo setup'}).click();
-  await page.waitForURL('**/servo.html#servo-workspace');
-  assert.ok(await page.locator('#servo-workspace #servo-model').isVisible());
+  assert.equal(await zhFaq.textContent(),'FAQ (Wiki) ↗');
+  assert.equal(await zhFaq.getAttribute('href'),'https://wiki.xgorobot.com/kb/the-xgo-series-robot/duck-troubleshooting?model=duck');
 });
 
 test('hiding the page while a default pose request is pending releases after the request',async t=>{
@@ -178,7 +181,7 @@ test('four steps, reference pictures, and bilingual narrow layout',async t=>{
   assert.equal(await page.locator('#zones,#zonebar,[data-calibration-mode],[data-center]').count(),0);
   assert.doesNotMatch(await page.locator('main').innerText(),/逐个标定|切换标定方式/);
   await page.evaluate(()=>{for(const image of document.images)image.loading='eager';});
-  const images=await page.locator('main img').evaluateAll(items=>Promise.all(items.map(async image=>{
+  const images=await page.locator('main section img').evaluateAll(items=>Promise.all(items.map(async image=>{
     await image.decode();
     return [image.getAttribute('src'),image.naturalWidth,image.naturalHeight];
   })));
@@ -220,6 +223,15 @@ test('single-servo guide opens on demand with the original references and only c
   const select=panel.locator('select'),start=panel.locator('#single-start');
   await select.waitFor();
   assert.equal(await select.locator('option').count(),15);
+  assert.deepEqual(
+    await select.locator('optgroup').evaluateAll(groups=>groups.map(g=>g.label)),
+    ['左腿','右腿','头颈']
+  );
+  assert.deepEqual(
+    await select.locator('option').evaluateAll(opts=>opts.map(o=>Number(o.value))),
+    [10,11,12,13,14,20,21,22,23,24,30,31,32,33,34]
+  );
+  assert.equal(await select.inputValue(),'10');
   assert.equal(await start.isDisabled(),true);
   for(const [id,group] of [[30,'head'],[12,'legs'],[22,'legs']]){
     await select.selectOption(String(id));

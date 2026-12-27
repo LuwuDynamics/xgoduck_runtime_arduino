@@ -13,7 +13,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT/'python'), str(ROOT/'tools/gamepad')]
 from input_reader import (
     normalize, is_gamepad, gamepad_layout, read_gamepad_state, trigger_pressed,
-    SDLBackend, read_sdl_controller_state, read_sdl_joystick_state,
+    SDLBackend, InputReader, BluetoothInput, build_sdl_hints, kernel_hid_nintendo_loaded,
+    read_sdl_controller_state, read_sdl_joystick_state,
     SDL_CONTROLLERAXISMOTION, SDL_CONTROLLERBUTTONDOWN, SDL_CONTROLLERBUTTONUP,
     SDL_CONTROLLERDEVICEREMOVED, SDL_JOYAXISMOTION, SDL_JOYBUTTONDOWN, SDL_JOYHATMOTION,
     SDL_HAT_UP, SDL_HAT_RIGHT, _SDLEvent,
@@ -38,10 +39,14 @@ class GamepadTest(unittest.TestCase):
         self.c.bridge_recovery = None
         self.c._motion_needs_neutral = set()
         self.c.roller_mode = False
+        self.c.headstand_active = self.c.arm_pending = False
+        self.c.feedback = None
         self.c._imu_job = {'active': False}
         self.c.sitstand_phase, self.c.kick_until = 'idle', 0.
         self.g = GamepadControl.__new__(GamepadControl)
         self.g.controller = self.c
+        self.g._clear_pending()
+        self.g._manual_stop_id = None
         self.g.wait_for_neutral = False
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -154,6 +159,123 @@ class GamepadTest(unittest.TestCase):
         self.assertFalse(self.g.wait_for_neutral)
         self.g.consume(self.data)
         self.c.command.assert_called_with(twist=[.05, 0., -.125], source='gamepad')
+
+    def auto_sample(self, stamp, **kw):
+        data = dict(self.data, auto_enable=True, stamp=stamp, axes=dict(lx=0.,ly=0.,rx=0.,ry=0.))
+        with unittest.mock.patch.object(time, 'monotonic', return_value=stamp):
+            self.g.consume(data | kw)
+
+    def test_boot_and_reconnect_auto_enable_require_neutral_and_new_press(self):
+        self.g.enabled, self.c.input_source, self.c.mode = False, 'web', 'shadow'
+        self.auto_sample(1.)
+        self.auto_sample(1.2, buttons={'start':True})
+        self.auto_sample(1.4)
+        self.auto_sample(1.6, axes=dict(lx=0.,ly=0.,rx=-.4185,ry=.423))
+        self.auto_sample(1.8)
+        self.auto_sample(2.)
+        self.assertTrue(self.g.status()['auto_pending'])
+        self.assertFalse(self.g.enabled)
+        self.auto_sample(2.2)
+        self.assertTrue(self.g.enabled)
+        self.assertFalse(self.g.status()['auto_pending'])
+        self.assertEqual(self.c.input_source, 'gamepad')
+        self.c.set_mode.assert_not_called()
+        self.c.command.assert_not_called()
+        self.auto_sample(2.3, buttons={'start':True})
+        self.c.set_mode.assert_called_once_with('policy')
+        self.auto_sample(2.4, connected=False)
+        self.c.set_mode.assert_called_with('off')
+        self.assertFalse(self.g.enabled)
+        self.auto_sample(2.5, id='new')
+        self.auto_sample(2.9, id='new')
+        self.assertTrue(self.g.enabled)
+        self.assertEqual(self.c.set_mode.call_count, 2)
+
+    def test_auto_enable_stays_off_after_stop_or_cancel_on_same_link(self):
+        self.g.enable(False)
+        for t in (1., 1.4):
+            self.auto_sample(t)
+        self.assertFalse(self.g.enabled)
+        self.auto_sample(1.5, id='next')
+        self.assertTrue(self.g.auto_pending)
+        self.g.enable(False)
+        for t in (1.6, 2.):
+            self.auto_sample(t, id='next')
+        self.assertFalse(self.g.enabled)
+        self.assertFalse(self.g.auto_pending)
+        self.auto_sample(2.1, id='another')
+        self.auto_sample(2.5, id='another')
+        self.assertTrue(self.g.enabled)
+
+    def test_auto_enable_excludes_manual_devices_and_busy_robot(self):
+        self.g.enabled = False
+        for mode,source,allowed,armed in [('calibrate','web',True,False), ('servo_debug','web',True,False),
+                ('hold','web',True,False), ('policy','web',True,True), ('off','voice',True,False),
+                ('off','web',False,False), ('off','web',True,True)]:
+            self.c.mode, self.c.input_source, self.c.feedback = mode, source, Mock(enabled=armed)
+            for t in (1., 1.4):
+                self.auto_sample(t, auto_enable=allowed)
+            self.assertFalse(self.g.enabled)
+        self.c.set_mode.assert_not_called()
+        self.c.command.assert_not_called()
+
+    def test_raw_switch_right_stick_fix_requires_confirmed_centre_and_fresh_data(self):
+        reader = BluetoothInput('')
+        reader.fd = 123
+        def sample(t, x, y, rx=-.4185, ry=.423):
+            data = dict(connected=True, axes=dict(lx=.25,ly=-.5,rx=rx,ry=ry))
+            frames = [BlockingIOError()]
+            if x is not None:
+                frames.insert(0, bytes([0x30]) + bytes(8) + (x | y << 12).to_bytes(3, 'little'))
+            with unittest.mock.patch('input_reader.os.read', side_effect=frames):
+                reader.update(data, t)
+            return data
+        for i in range(4):
+            self.assertEqual(sample(i, 1100, 1100)['axes']['rx'], -.4185)
+            self.assertEqual(sample(i, 2048, 2032, .0, .0)['axes']['rx'], 0.)
+        self.assertFalse(reader.use_raw)
+        for i in range(3):
+            centered = sample(5 + i * .025, 2048, 2032)
+        self.assertTrue(reader.use_raw)
+        self.assertEqual(centered['axes'], dict(lx=.25,ly=-.5,rx=0.,ry=0.))
+        self.assertEqual(sample(5.1, 4095, 4095)['axes'], dict(lx=.25,ly=-.5,rx=1.,ry=-1.))
+        self.assertEqual(sample(5.2, 0, 0)['axes'], dict(lx=.25,ly=-.5,rx=-1.,ry=1.))
+        self.assertFalse(sample(5.5, None, None)['connected'])
+
+    def test_auto_enable_only_for_selected_paired_trusted_bluetooth_gamepad(self):
+        source = ast.parse((ROOT/'tools/gamepad/server.py').read_text())
+        cls = next(n for n in source.body if isinstance(n, ast.ClassDef) and n.name == 'Bluetooth')
+        funcs = [n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name in ('input_snapshot', '_boot_reconnect')]
+        dbus, clock = Mock(), Mock()
+        env = dict(time=clock, dbus=dbus, BLUEZ='bluez', DEVICE='device')
+        exec(compile(ast.Module(body=funcs, type_ignores=[]), 'server.py', 'exec'), env)
+        m = Mock(lock=threading.RLock(), remote_selected=False, paths={'A':'pad'})
+        pad = dict(kind='gamepad', address='A', paired=True, trusted=True, connected=True)
+        m.state = dict(available=True, busy=False, powered=True, discovering=False, devices=[pad])
+        m.unitree.snapshot.return_value = {}
+        hid = dict(connected=True, _bt_address='A', devices=[dict(selected=True)])
+        m.reader.snapshot.return_value = hid
+        self.assertTrue(env['input_snapshot'](m)['auto_enable'])
+        self.assertNotIn('_bt_address', env['input_snapshot'](m))
+        for change in (dict(paired=False),dict(trusted=False),dict(address='B'),dict(connected=False)):
+            m.state['devices'] = [pad | change]
+            self.assertFalse(env['input_snapshot'](m)['auto_enable'])
+        m.state['devices'] = [pad]
+        m.reader.snapshot.return_value = hid | dict(devices=[dict(selected=True),dict(selected=False)])
+        self.assertFalse(env['input_snapshot'](m)['auto_enable'])
+        m.reader.snapshot.return_value = dict(connected=False)
+        m._boot_connect_at, m._boot_connect_until = 5.,45.
+        clock.monotonic.return_value = 6.
+        offline = pad | dict(connected=False)
+        for devices in ([],[offline,offline],[offline | dict(trusted=False)], [offline | dict(paired=False)]):
+            env['_boot_reconnect'](m,devices)
+        dbus.Interface.assert_not_called()
+        env['_boot_reconnect'](m,[offline])
+        env['_boot_reconnect'](m,[offline])
+        clock.monotonic.return_value = 50.
+        env['_boot_reconnect'](m,[offline])
+        dbus.Interface.return_value.Connect.assert_called_once()
+        dbus.Interface.return_value.Pair.assert_not_called()
 
     def learn(self, action='pick'):
         self.g.enabled = False
@@ -696,6 +818,130 @@ class GamepadTest(unittest.TestCase):
         paths.clear()
         self.assertEqual(self.g._poll_input(), self.data)
         self.assertEqual(paths, ['/status'])
+
+    def test_sdl_hints_disable_switch_hidapi_when_hid_nintendo_loaded(self):
+        with tempfile.TemporaryDirectory() as td:
+            mod_dir = Path(td) / 'hid_nintendo'
+            self.assertFalse(kernel_hid_nintendo_loaded(mod_dir))
+            mod_dir.mkdir()
+            self.assertTrue(kernel_hid_nintendo_loaded(mod_dir))
+
+        hints_loaded = dict(build_sdl_hints(hid_nintendo_loaded=True))
+        self.assertEqual(hints_loaded[b'SDL_JOYSTICK_HIDAPI'], b'1')
+        self.assertEqual(hints_loaded[b'SDL_JOYSTICK_HIDAPI_XBOX'], b'1')
+        self.assertEqual(hints_loaded[b'SDL_JOYSTICK_HIDAPI_SWITCH'], b'0')
+        self.assertEqual(hints_loaded[b'SDL_JOYSTICK_HIDAPI_JOY_CONS'], b'0')
+
+        hints_absent = dict(build_sdl_hints(hid_nintendo_loaded=False))
+        self.assertEqual(hints_absent[b'SDL_JOYSTICK_HIDAPI_SWITCH'], b'1')
+        self.assertEqual(hints_absent[b'SDL_JOYSTICK_HIDAPI_JOY_CONS'], b'1')
+
+    def test_input_reader_snapshot_does_not_block_during_slow_step_and_preserves_select(self):
+        entered_slow = threading.Event()
+        release_slow = threading.Event()
+        seen_requested = []
+        closed = threading.Event()
+
+        class BlockingBackend:
+            name = 'sdl2'
+            def __init__(self):
+                self.calls = 0
+
+            def step(self, selected, previous_id, previous_buttons, press_counts, now):
+                self.calls += 1
+                seen_requested.append(selected)
+                if self.calls == 2:
+                    entered_slow.set()
+                    release_slow.wait(2.0)
+                sel = selected or 'sdl:10'
+                return (
+                    sel,
+                    {'connected': True, 'id': sel, 'path': sel, 'name': 'Pro Controller',
+                     'axes': {'lx': 0.0, 'ly': 0.0, 'rx': 0.0, 'ry': 0.0},
+                     'buttons': {}, 'devices': [{'path': 'sdl:10', 'name': 'A', 'selected': sel == 'sdl:10'},
+                                                {'path': 'sdl:12', 'name': 'B', 'selected': sel == 'sdl:12'}],
+                     'stamp': now, 'backend': 'sdl2'},
+                    sel, previous_buttons, press_counts,
+                )
+
+            def paths(self):
+                return {'sdl:10', 'sdl:12'}
+
+            def close(self):
+                closed.set()
+
+        reader = InputReader(backend_factory=BlockingBackend, active_poll_s=0.005, idle_poll_s=0.05)
+        try:
+            self.assertTrue(entered_slow.wait(1.0))
+            t0 = time.monotonic()
+            snap = reader.snapshot()
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 0.1)
+            self.assertTrue(snap['connected'])
+            # Selecting another device while step() is blocked must survive step() publishing.
+            reader.select('sdl:12')
+            release_slow.set()
+            deadline = time.monotonic() + 1.0
+            while time.monotonic() < deadline:
+                if reader.snapshot().get('path') == 'sdl:12':
+                    break
+                time.sleep(0.01)
+            self.assertEqual(reader.snapshot().get('path'), 'sdl:12')
+            self.assertIn('sdl:12', seen_requested)
+        finally:
+            release_slow.set()
+            reader.close()
+        self.assertTrue(closed.is_set())
+
+    def test_input_reader_uses_idle_poll_interval_when_no_devices(self):
+        ticks = []
+
+        class IdleBackend:
+            name = 'sdl2'
+            def step(self, selected, previous_id, previous_buttons, press_counts, now):
+                ticks.append(now)
+                return None, {'connected': False, 'devices': [], 'error': '', 'stamp': now, 'backend': 'sdl2'}, None, {}, {}
+
+            def paths(self):
+                return set()
+
+            def close(self):
+                pass
+
+        reader = InputReader(backend_factory=IdleBackend, active_poll_s=0.005, idle_poll_s=0.08)
+        try:
+            time.sleep(0.14)
+        finally:
+            reader.close()
+        # At 0.08 s idle backoff, 0.14 s should run only 2-3 ticks (not ~28 ticks at 0.005 s).
+        self.assertLessEqual(len(ticks), 4)
+
+    def test_handler_respond_ignores_broken_pipe(self):
+        srv_source = ast.parse((ROOT / 'tools/gamepad/server.py').read_text())
+        handler_cls = next(n for n in srv_source.body if isinstance(n, ast.ClassDef) and n.name == 'Handler')
+        respond_fn = next(n for n in handler_cls.body if isinstance(n, ast.FunctionDef) and n.name == 'respond')
+        ns_h = {'json': json}
+        exec(compile(ast.Module(body=[respond_fn], type_ignores=[]), 'server.py', 'exec'), ns_h)
+        for err in (BrokenPipeError(32, 'Broken pipe'), ConnectionResetError(104, 'Connection reset')):
+            dummy = SimpleNamespace(
+                send_response=lambda code: None,
+                send_header=lambda k, v: None,
+                end_headers=Mock(side_effect=err),
+                wfile=Mock(),
+            )
+            ns_h['respond'](dummy, 200, {'ok': True})
+
+    def test_vendored_nintendo_driver_sources_match_pinned_checksums(self):
+        import hashlib
+        nintendo_dir = ROOT / 'tools/gamepad/nintendo'
+        installer = (ROOT / 'tools/gamepad/install-nintendo-driver.sh').read_text()
+        sums = (nintendo_dir / 'SHA256SUMS').read_text().strip().splitlines()
+        self.assertEqual(len(sums), 2)
+        for line in sums:
+            expected, filename = line.split()
+            actual = hashlib.sha256((nintendo_dir / filename).read_bytes()).hexdigest()
+            self.assertEqual(actual, expected, filename)
+            self.assertIn(f'{expected}  {filename}', installer)
 
 
 if __name__=='__main__': unittest.main()

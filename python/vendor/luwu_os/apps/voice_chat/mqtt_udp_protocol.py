@@ -81,8 +81,15 @@ class MqttUdpProtocol:
         self.on_connected = None          # ()
         self.on_disconnected = None       # ()
         self.on_credentials_expired = None  # async () -> dict|None 凭据失效时回 OTA 刷新
+        self.on_mqtt_connect = None       # (rtt_ms)
+        self.on_hello_rtt = None          # (rtt_ms, session_id)
+        self.on_packet_gap = None         # (kind, arrival_ms, packet_ms)
 
         self.session_id = ""
+        self.mqtt_endpoint = None         # (host, port)
+        self.mqtt_connect_ms = None
+        self.hello_rtt_ms = None
+        self._mqtt_connect_started_at = 0.0
         self.server_sample_rate = 24000
         self.server_frame_duration = 60
 
@@ -191,6 +198,8 @@ class MqttUdpProtocol:
                 self._stop_mqtt_client(old)
                 # Both calls are nonblocking. Shutdown takes this same short
                 # guard, but never waits for client construction or TLS I/O.
+                self.mqtt_endpoint = (broker, port)
+                self._mqtt_connect_started_at = time.monotonic()
                 client.connect_async(broker, port)
                 client.loop_start()
             print(f"[protocol] MQTT 连接中: {broker}:{port}")
@@ -211,6 +220,14 @@ class MqttUdpProtocol:
             self._mqtt_connected = True
             self._reject_count = 0
             self._reconnect_interval_ms = MQTT_RECONNECT_INITIAL_MS
+            if self._mqtt_connect_started_at:
+                self.mqtt_connect_ms = round(max(0.0, (time.monotonic() - self._mqtt_connect_started_at) * 1000.0), 1)
+                cb = self.on_mqtt_connect
+                if callable(cb):
+                    try:
+                        cb(self.mqtt_connect_ms)
+                    except Exception:
+                        pass
             pub = self.settings.get("publish_topic", "device-server")
             sub = self.settings.get("subscribe_topic") or ""
             if sub and sub != "null":
@@ -363,6 +380,7 @@ class MqttUdpProtocol:
         hello_ok = False
         for attempt in range(1, HELLO_MAX_ATTEMPTS + 1):
             self._server_hello_event.clear()
+            hello_started = time.monotonic()
 
             if not await self.send_text(self._hello_message()):
                 return False
@@ -370,6 +388,13 @@ class MqttUdpProtocol:
             try:
                 await asyncio.wait_for(self._server_hello_event.wait(),
                                        timeout=HELLO_WAIT_TIMEOUT_S)
+                self.hello_rtt_ms = round(max(0.0, (time.monotonic() - hello_started) * 1000.0), 1)
+                cb = self.on_hello_rtt
+                if callable(cb):
+                    try:
+                        cb(self.hello_rtt_ms, self.session_id)
+                    except Exception:
+                        pass
                 hello_ok = True
                 break
             except asyncio.TimeoutError:
@@ -508,6 +533,12 @@ class MqttUdpProtocol:
                 self.on_network_error(f"发送音频失败: {e}")
             return False
 
+    def reset_packet_gap_baseline(self):
+        """Reset inter-packet gap diagnostics at the start of a new TTS reply so
+        normal silence between turns is never misclassified as a server stall."""
+        self._last_packet_ts = None
+        self._last_packet_at = 0.0
+
     def _on_udp_packet(self, data: bytes):
         """UDP Encrypted OPUS Packet:
         |type 1|flags 1|payload_len 2|ssrc 4|timestamp 4|sequence 4|payload|
@@ -534,8 +565,15 @@ class MqttUdpProtocol:
             tb_ms = (timestamp - self._last_packet_ts) & 0xFFFFFFFF  # 服务端声称的音频时间轴间隔
             at_ms = int((now - self._last_packet_at) * 1000)         # 实际到达间隔
             if at_ms > 250:
+                kind = "network_jitter" if tb_ms < 150 else "server_stall"
                 print(f"[protocol] 供数异常: 到达间隔 {at_ms}ms / 报文间隔 {tb_ms}ms"
-                      f" → {'网络延迟' if tb_ms < 150 else '服务端断供'}")
+                      f" → {'网络延迟' if kind == 'network_jitter' else '服务端断供'}")
+                cb = self.on_packet_gap
+                if callable(cb):
+                    try:
+                        cb(kind, at_ms, tb_ms)
+                    except Exception:
+                        pass
         self._last_packet_ts = timestamp
         self._last_packet_at = now
 

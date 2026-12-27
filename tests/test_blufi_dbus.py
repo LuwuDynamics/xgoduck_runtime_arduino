@@ -13,7 +13,7 @@ from dbus_next.service import ServiceInterface, dbus_property, method, PropertyA
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tools/ai-support'))
 from blufi import Peripheral, ADAPTER, SERVICE, AD, close_bus
-from provisioning import frame, CTRL, DATA, SSID, PASSWORD, CONNECT, CUSTOM, CHECKSUM
+from provisioning import frame, CTRL, DATA, SSID, PASSWORD, CONNECT, STATUS, CUSTOM, CHECKSUM
 
 
 class Adapter(ServiceInterface):
@@ -83,7 +83,8 @@ class GattRoundTripTest(unittest.IsolatedAsyncioTestCase):
             adapter, gatt, advertisements = Adapter(), GattManager(), AdManager()
             for obj in (adapter, gatt, advertisements):
                 bluez.export(ADAPTER, obj)
-            wifi = type('Wifi', (), dict(connect=AsyncMock(return_value=True)))()
+            wifi = type('Wifi', (), dict(connect=AsyncMock(return_value=True),
+                                         status=AsyncMock(return_value={'connected': True})))()
             events, values = [], []
             with patch.dict(os.environ, DBUS_SYSTEM_BUS_ADDRESS=address):
                 peripheral = Peripheral('02:12:34:56:AB:CD', wifi, lambda event, data: events.append(event))
@@ -105,6 +106,14 @@ class GattRoundTripTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(advertisement['ServiceUUIDs'].value, ['0000ffff-0000-1000-8000-00805f9b34fb'])
                 self.assertNotIn('TxPower', advertisement)
                 await properties.call_set('org.bluez.LEAdvertisement1', 'TxPower', Variant('n', 7))
+                intro = await phone.introspect(owner, SERVICE + '/name')
+                name_obj = phone.get_proxy_object(owner, SERVICE + '/name', intro)
+                name_props = await name_obj.get_interface('org.freedesktop.DBus.Properties').call_get_all('org.bluez.GattCharacteristic1')
+                self.assertEqual(name_props['UUID'].value, '0000ff03-0000-1000-8000-00805f9b34fb')
+                self.assertEqual(name_props['Flags'].value, ['read'])
+                name_char = name_obj.get_interface('org.bluez.GattCharacteristic1')
+                self.assertEqual(await name_char.call_read_value({}), b'XGO-DuckABCD')
+                self.assertEqual(await name_char.call_read_value({'offset': Variant('q', 4)}), b'DuckABCD')
                 intro = await phone.introspect(owner, SERVICE + '/notify')
                 notify = phone.get_proxy_object(owner, SERVICE + '/notify', intro)
                 notify.get_interface('org.freedesktop.DBus.Properties').on_properties_changed(
@@ -126,6 +135,19 @@ class GattRoundTripTest(unittest.IsolatedAsyncioTestCase):
                 await peripheral.session.connect_task
                 self.assertIn('provisioned', events)
                 wifi.connect.assert_awaited_once_with('Office:A', 'fixture-password')
+                # A new subscriber can obtain the same binding ID without reconfiguring Wi-Fi.
+                self.assertTrue(await peripheral.healthy())
+                values.clear()
+                await characteristic.call_start_notify()
+                options = {'device': Variant('o', '/org/bluez/hci0/dev_SECOND_PHONE')}
+                await write.call_write_value(frame(CTRL, STATUS, 0, flags=CHECKSUM), options)
+                for _ in range(100):
+                    if any(raw[0] >> 2 == CUSTOM for raw in values):
+                        break
+                    await asyncio.sleep(.01)
+                self.assertIn(bytes.fromhex('02123456abcd'), [raw[4:] for raw in values if raw[0] >> 2 == CUSTOM])
+                self.assertEqual(wifi.connect.await_count, 1)
+                await characteristic.call_stop_notify()
                 advertisements.active = 0
                 self.assertFalse(await peripheral.healthy())
                 await peripheral.stop()

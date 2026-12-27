@@ -7,15 +7,19 @@ import urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
+# Reuse one no-proxy opener across requests; calling build_opener() per call
+# creates cyclic OpenerDirector <-> Handler graphs (~43 objects/call) that
+# trigger 250-460 ms Gen-2 GC pauses in the 50 Hz motion process.
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
 def request(port, token, path, body=None, timeout=1.0):
     req = urllib.request.Request(
         f'http://127.0.0.1:{port}{path}',
         data=None if body is None else json.dumps(body, allow_nan=False).encode(),
         headers={'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json'})
-    # Never route local robot IPC through environment proxies.
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
-        with opener.open(req, timeout=timeout) as response:
+        with _NO_PROXY_OPENER.open(req, timeout=timeout) as response:
             return json.load(response)
     except urllib.error.HTTPError as exc:
         try:

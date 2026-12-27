@@ -13,7 +13,7 @@
     const en = element.textContent;
     labels.set(element, () => t(en, element.dataset.zh));
   }
-  const attributes = ['alt', 'aria-label', 'title'].flatMap(attr =>
+  const attributes = ['alt', 'aria-label', 'title', 'href'].flatMap(attr =>
     [...document.querySelectorAll(`[data-zh-${attr}]`)].map(element =>
       [element, attr, element.getAttribute(attr), element.getAttribute('data-zh-' + attr)]));
 
@@ -39,6 +39,9 @@
     button.textContent = t('中文', 'EN');
     button.title = t('切换为中文', 'Switch to English');
     button.setAttribute('aria-label', button.title);
+    if (typeof CustomEvent === 'function' && typeof window.dispatchEvent === 'function') {
+      window.dispatchEvent(new CustomEvent('duck-panel-languagechange'));
+    }
   }
 
   button.onclick = () => { chinese = !chinese; render(); };

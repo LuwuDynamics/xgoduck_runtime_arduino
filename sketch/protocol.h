@@ -133,3 +133,27 @@ static_assert(sizeof(CalReplyPacket) == 10, "Cal reply ABI");
 static_assert(sizeof(ServoPacket) == 12, "Servo ABI");
 static_assert(sizeof(RawPacket) == 38, "Raw ABI");
 static_assert(sizeof(ServoReplyPacket) == 14, "Servo reply ABI");
+
+enum ImuCodOp : uint8_t {
+  IMU_COD_STATUS = 0,
+  IMU_COD_RUN = 1,
+  IMU_COD_APPLY = 2
+};
+struct __attribute__((packed)) ImuCodRequest {
+  char magic[4];      // "DCQ1"
+  uint8_t op, reserved;
+  uint16_t seq;
+  uint16_t gains[3];  // Gyro X/Y/Z gains (dVX, dVY, dVZ) for IMU_COD_APPLY.
+};
+struct __attribute__((packed)) ImuCodPacket {
+  char magic[4];      // "DCI1"
+  uint8_t version, op, ok, busy;
+  uint8_t codApplied, codStatus, revId, reserved;
+  uint8_t fwVer[3], reserved2;
+  uint8_t usid[6];
+  uint16_t codMs;
+  uint16_t gains[3];
+  uint16_t seq;
+};
+static_assert(sizeof(ImuCodRequest) == 14, "IMU COD request ABI");
+static_assert(sizeof(ImuCodPacket) == 32, "IMU COD reply ABI");

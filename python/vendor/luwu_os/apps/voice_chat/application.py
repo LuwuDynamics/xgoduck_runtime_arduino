@@ -21,6 +21,7 @@ from pathlib import Path
 
 from audio_codec import AudioCodec, AudioConfig
 from mqtt_udp_protocol import MqttUdpProtocol, ListeningMode, AbortReason
+from voice_latency import VoiceLatencyTracker
 from ota import OtaManager, STATE_DIR, get_device_id, get_client_id, migrate_state_file
 from mcp_server import McpServer
 from vision import VisionClient
@@ -98,6 +99,8 @@ class Application:
         self._closing = False
         self._tasks = set()
         self._tts_generation = 0
+        self._tts_drain_generation = None
+        self.latency = VoiceLatencyTracker()
         wake_cfg = config.get("wakeword", {})
         self._shared_wake_capture = bool(wake_cfg.get("shared_capture"))
         self._wake_interrupt_enabled = self._shared_wake_capture and bool(wake_cfg.get("interrupt_playback"))
@@ -173,6 +176,11 @@ class Application:
                 pass
             self.audio = None
         audio_cfg = self.config.get("audio", {})
+        extra_audio = {
+            k: audio_cfg[k]
+            for k in ("native_input", "native_output", "adaptive_prebuffer")
+            if k in audio_cfg
+        }
         self.audio = self.config.get('audio_factory', AudioCodec)(
             output_rate=audio_cfg.get("output_sample_rate", AudioConfig.OUTPUT_SAMPLE_RATE),
             frame_ms=audio_cfg.get("frame_duration", AudioConfig.FRAME_DURATION_MS),
@@ -182,7 +190,8 @@ class Application:
             input_latency=audio_cfg.get("input_latency"),
             input_channels=audio_cfg.get("input_channels", 1),
             output_latency=audio_cfg.get("output_latency"),
-            prebuffer_ms=audio_cfg.get("prebuffer_ms"))
+            prebuffer_ms=audio_cfg.get("prebuffer_ms"),
+            **extra_audio)
         self.audio.output_transform = self.config.get("output_transform", lambda pcm: pcm)
         self.audio.input_transform = self.config.get("input_transform", lambda pcm: pcm)
         self.audio.input_downmix = self.config.get('input_downmix')
@@ -190,6 +199,7 @@ class Application:
         self.audio.output_reset_observer = self.config.get('output_reset_observer')
         self.audio.on_output_stall = self.config.get('output_stall_observer')
         self.audio.on_audio_frame = self._on_capture_frame
+        self.audio.on_prebuffer_released = self.latency.on_prebuffer_released
         # 首次运行(无持久化状态)时以 config.enable_aec 为准 (缺省关闭), 之后小程序开关优先
         if not AEC_STATE_FILE.exists():
             self.aec_enabled = bool(self.config.get("enable_aec", False))
@@ -250,6 +260,9 @@ class Application:
         self.protocol.on_audio_channel_closed = self._on_audio_channel_closed
         self.protocol.on_network_error = self._on_network_error
         self.protocol.on_credentials_expired = self._refresh_credentials
+        self.protocol.on_mqtt_connect = self.latency.on_mqtt_connect
+        self.protocol.on_hello_rtt = self.latency.on_hello_rtt
+        self.protocol.on_packet_gap = self.latency.on_packet_gap
 
         await self.protocol.start()  # MQTT 常驻连接 (指数退避自动重连)
 
@@ -836,6 +849,15 @@ class Application:
     async def _on_audio_channel_closed(self):
         print("[app] 音频通道已关闭")
         self.keep_listening = False
+        if self.state == DeviceState.SPEAKING and not self.aborted and self.audio is not None:
+            # Server sends `goodbye` right after `tts:stop` while ~1 s of
+            # buffered farewell speech is still playing. Stop uplink capture
+            # immediately and let the queued farewell finish draining to IDLE.
+            self.audio.set_capture_enabled(False)
+            self.audio.stop_plc()
+            if not self.audio.is_playback_idle():
+                self._ensure_tts_drain(self._tts_generation)
+                return
         if self.state != DeviceState.IDLE:
             self._back_to_idle()
 
@@ -849,6 +871,7 @@ class Application:
     def _on_incoming_audio(self, payload, timestamp):
         if not self._closing and self.state == DeviceState.SPEAKING and not self.aborted:
             self._last_tts_audio_at = time.monotonic()
+            self.latency.on_first_audio_packet(self._last_tts_audio_at)
             self.audio.write_opus(payload)
 
     def _on_incoming_json(self, data):
@@ -862,6 +885,7 @@ class Application:
             if text:
                 print(f"[app] >> 用户: {text}")
                 self._notify_status(self.state, text)
+                self.latency.on_stt(session_id=getattr(self.protocol, "session_id", ""))
                 # 播报中收到 STT = 服务端 VAD 已确认打断, 立即清掉残余 TTS 音频
                 # (打断发生到服务端停发 TTS 有 RTT 窗口, 队列里会残留几百毫秒)
                 if self.state == DeviceState.SPEAKING and not self.aborted:
@@ -905,12 +929,20 @@ class Application:
         print(f"[app] MCP 请求: {method}")
         self._mcp_inflight += 1
         self._last_tts_audio_at = time.monotonic()
+        mcp_started = self._last_tts_audio_at
+        tool_name = None
+        if isinstance(payload, dict) and method == "tools/call":
+            params = payload.get("params")
+            if isinstance(params, dict):
+                tool_name = params.get("name")
         try:
             reply = await self.mcp.handle_message_async(
                 payload, self.loop.run_in_executor)
         finally:
             self._mcp_inflight = max(0, self._mcp_inflight - 1)
             self._last_tts_audio_at = time.monotonic()
+            if method == "tools/call":
+                self.latency.on_mcp_call(tool_name or method, (self._last_tts_audio_at - mcp_started) * 1000.0)
         if reply is not None and self.protocol:
             ok = await self.protocol.send_mcp_message(reply)
             # 诊断: 应答是否真的发出去 (排查工具结果不回导致服务端卡死)
@@ -950,8 +982,10 @@ class Application:
             self._set_state(DeviceState.LISTENING)
         else:
             self._back_to_idle()
+        local_ms = (time.monotonic() - started) * 1000
+        self.latency.on_interrupt(local_ms)
         print(f"[app] TTS 打断: 已停止缓存和声卡播放，"
-              f"本地处理={(time.monotonic()-started)*1000:.1f}ms")
+              f"本地处理={local_ms:.1f}ms")
 
     def _handle_tts(self, data):
         if self.state == DeviceState.SPEAKING and self.aborted:
@@ -961,6 +995,10 @@ class Application:
             self._tts_generation += 1
             self.aborted = False
             self._last_tts_audio_at = time.monotonic()
+            reset_gap = getattr(self.protocol, "reset_packet_gap_baseline", None)
+            if callable(reset_gap):
+                reset_gap()
+            self.latency.on_tts_sentence(data)
             # 只清未解码的 opus 残留, 保留刚入队的提示音 (send.wav 等)
             self.audio.clear_play_queue(clear_pcm=False,
                                         reset_aec=not self.audio.aec_enabled)
@@ -985,13 +1023,21 @@ class Application:
                 # 回合结束禁止 PLC 拖尾, 保证 is_playback_idle 及时判闲
                 # (句间断供仍可垫, 见 audio_codec._maybe_plc_pad)
                 self.audio.stop_plc()
-                self._spawn(self._wait_tts_playback_done(self._tts_generation))
+                self.latency.on_turn_end()
+                self._ensure_tts_drain(self._tts_generation)
         elif state == "sentence_start":
             self._last_tts_audio_at = time.monotonic()
+            self.latency.on_tts_sentence(data)
             text = data.get("text", "")
             if text:
                 print(f"[app] << 助手: {text}")
                 self._notify_status(DeviceState.SPEAKING, text)
+
+    def _ensure_tts_drain(self, generation):
+        if self._tts_drain_generation == generation:
+            return
+        self._tts_drain_generation = generation
+        self._spawn(self._wait_tts_playback_done(generation))
 
     async def _wait_tts_playback_done(self, generation=None):
         """等播放队列排空 (executor 内轮询, 不阻塞事件循环)"""

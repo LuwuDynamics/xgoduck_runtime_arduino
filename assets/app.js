@@ -75,13 +75,15 @@ function showFirstControlTip() {
 }
 showFirstControlTip();
 const actionLabels={
-  pick:['Pick','叼东西'],roulade:['Roulade','翻滚'],sit:['Sit','坐下'],stand:['Stand','站起'],
+  pick:['Pick','叼东西'],roulade:['Roulade','翻滚'],headstand:['Headstand','倒立'],
+  headstand_exit:['Exit headstand','退出倒立'],sit:['Sit','坐下'],stand:['Stand','站起'],
   left_kick:['Left kick','左脚踢球'],right_kick:['Right kick','右脚踢球']
 };
 const modeLabels={
   shadow:['inference only','仅推理'],off:['torque off','舵机卸力'],hold:['default pose','默认姿态'],
   policy:['walk','行走'],calibrate:['calibration','标定'],servo_debug:['servo setup','舵机设置'],
-  sit:['sit','坐姿'],stand:['stand','正在站起'],left_kick:['left kick','左脚踢球'],right_kick:['right kick','右脚踢球']
+  sit:['sit','坐姿'],stand:['stand','正在站起'],headstand:['headstand','倒立'],
+  left_kick:['left kick','左脚踢球'],right_kick:['right kick','右脚踢球']
 };
 const recoveryLabels={walk:['Walking','行走中'],default_pose:['Preparing to get up','准备起身'],getup:['Getting up','正在起身']};
 const serverMessages=new Map([
@@ -107,6 +109,10 @@ const serverMessages=new Map([
   ['IMU vector must have three values','IMU 读数无效，请检查 IMU 后重试。'],
   ['IMU contains nonfinite values','IMU 读数无效，请检查 IMU 后重试。'],
   ['Movement detected. Hold the board still and try again.','检测到晃动，请保持主板静止后重试。'],
+  ['Calibrating gyroscope sensitivity (COD)… Keep the board still.','正在校准陀螺仪灵敏度（COD）…请保持主板静止。'],
+  ['IMU gyroscope calibration (COD) failed to start. Try again.','陀螺仪精度校准（COD）启动失败，请重试。'],
+  ['IMU gyroscope calibration (COD) timed out. Try again.','陀螺仪精度校准（COD）超时，请重试。'],
+  ['Lost connection while running IMU gyroscope calibration (COD).','陀螺仪精度校准（COD）期间连接中断，请重试。'],
   ['Gyroscope zero offset is too large. Check the IMU and try again.','陀螺仪零偏过大，请检查 IMU 后重试。'],
   ['Calibration cancelled because the control mode changed.','控制模式已切换，标定已取消。'],
   ['Calibration cancelled because the app stopped.','应用已停止，标定已取消。'],
@@ -148,6 +154,16 @@ const serverMessages=new Map([
   ['roulade only while walking','翻滚需要小鸭处于行走模式。'],
   ['wait for roulade to finish','请等待翻滚结束。'],
   ['wait for IMU feedback before roulade','请等待 IMU 反馈后再翻滚。'],
+  ['headstand model not loaded for this robot profile','当前机型未加载倒立模型。'],
+  ['exit skating mode before headstand','请先关闭滑行模式，再倒立。'],
+  ['wait for kick to finish before headstand','请等踢球完成后再倒立。'],
+  ['stand up before starting headstand','请先站起，再倒立。'],
+  ['headstand requires shadow/policy mode','请先切换到仅推理或行走模式，再倒立。'],
+  ['headstand only while walking upright','倒立需要小鸭处于行走站稳状态。'],
+  ['wait for IMU feedback before headstand','请等待 IMU 反馈后再倒立。'],
+  ['exit headstand first','请先退出倒立。'],
+  ['exit headstand before switching to walk','请先退出倒立，再切换到行走。'],
+  ['exit headstand before switching roller mode','请先退出倒立，再切换滑行模式。'],
   ['command exceeds bounds','指令参数超出范围。'],
   ['walking vx must be between -0.2 and 0.2','行走前后速度 vx 必须在 −0.2 到 0.2 之间。'],
   ['action scale must be within [0,2]','动作幅度必须在 0 到 2 之间。'],
@@ -179,6 +195,7 @@ function requestErrorText(error){
 let statusBusy=false, commandBusy=false, commandPending=false, rollerBusy=false;
 let rollerEnabled=false;
 let sitstandPhase='idle', sitstandBusy=false, sitstandReady=false;
+let headstandActive=false, headstandBusy=false, headstandLoaded=false;
 let kickActive=false, kickBusy=false;
 let imuCalibrationActive=false, imuReady=false;
 let imuState=null, controlModeAvailable=true;
@@ -190,7 +207,7 @@ const motionRanges={
 };
 function showPreparation(active){
   actionPreparing=!!active;
-  if(actionPreparing)for(const id of ['pick','roulade','sitstand','left_kick','right_kick','roller-mode'])$(id).disabled=true;
+  if(actionPreparing)for(const id of ['pick','roulade','headstand','sitstand','left_kick','right_kick','roller-mode'])$(id).disabled=true;
 }
 async function post(path, body){const r=await fetch('/api/'+path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});const x=await r.json();if(!r.ok)throw new Error(typeof x.detail==='string'&&x.detail?x.detail:'Request failed.');if(x.preparing)showPreparation(true);return x;}
 function showError(e){setText('message',()=>requestErrorText(e));}
@@ -231,6 +248,38 @@ $('roller-mode').onchange=async()=>{
 };
 $('pick').onclick=async()=>{try{await post('pick',{});setText('message',()=>t(...actionLabels.pick));}catch(e){showError(e);}};
 $('roulade').onclick=async()=>{try{await post('roulade',{});setText('message',()=>t(...actionLabels.roulade));}catch(e){showError(e);}};
+function updateHeadstandVisibility(){
+  // BD can report the fallback Duck model as loaded. Always keep an active action stoppable.
+  const canStart=window.DuckProfile?.current==='duck'&&headstandLoaded;
+  $('headstand').hidden=!(canStart||headstandActive);
+}
+window.addEventListener('duck-profilechange',updateHeadstandVisibility);
+function showHeadstand(state){
+  const active=!!state?.active;
+  const loaded=!!state?.loaded;
+  if(active!==headstandActive)zero(false);
+  headstandActive=active;
+  headstandLoaded=loaded;
+  updateHeadstandVisibility();
+  setText('headstand',()=>t(...actionLabels[active?'headstand_exit':'headstand']));
+  if(active){
+    document.querySelector('[data-mode="policy"]').disabled=true;
+    $('pick').disabled=$('roulade').disabled=$('sitstand').disabled=true;
+    $('left_kick').disabled=$('right_kick').disabled=true;
+    $('roller-mode').disabled=true;
+  }
+}
+$('headstand').onclick=async()=>{
+  if($('headstand').hidden||headstandBusy||actionPreparing)return;
+  const action=headstandActive?'stop':'start';
+  headstandBusy=true;$('headstand').disabled=true;
+  try{
+    const r=await post('headstand',{action});
+    showHeadstand(r);
+    setText('message',()=>action==='start'?t(...actionLabels.headstand):t(...actionLabels.headstand_exit));
+  }catch(e){showError(e);}
+  finally{headstandBusy=false;}
+};
 function showKick(state){
   const active=!!state?.active;
   if(active!==kickActive)zero(false);
@@ -238,7 +287,7 @@ function showKick(state){
   for(const side of ['left','right'])$(side+'_kick').disabled=kickBusy||active||actionPreparing;
   if(active){
     document.querySelector('[data-mode="policy"]').disabled=true;
-    $('pick').disabled=$('roulade').disabled=$('sitstand').disabled=true;
+    $('pick').disabled=$('roulade').disabled=$('headstand').disabled=$('sitstand').disabled=true;
     $('roller-mode').disabled=true;
   }
 }
@@ -263,7 +312,7 @@ function showSitstand(state){
   $('sitstand').disabled=sitstandBusy||phase==='stand'||!sitstandReady||kickActive||actionPreparing;
   if(phase!=='idle'){
     document.querySelector('[data-mode="policy"]').disabled=true;
-    $('pick').disabled=$('roulade').disabled=true;
+    $('pick').disabled=$('roulade').disabled=$('headstand').disabled=true;
     $('roller-mode').disabled=true;
   }
 }
@@ -379,9 +428,36 @@ window.addEventListener('pageshow', event => {
   }
 });
 
+let imuCodDialogDismissedFor = null;
+function imuCodSessionKey(state) {
+  return 'xgoduck.imuCodPromptDismissed:' + (state?.cod_usid || 'default') + ':' + (state?.cod_reason || 'missing');
+}
+function isImuCodDismissed(state) {
+  const key = imuCodSessionKey(state);
+  if (imuCodDialogDismissedFor === key) return true;
+  try { return sessionStorage.getItem(key) === '1'; } catch (_) { return false; }
+}
+function dismissImuCodDialog() {
+  if (imuState) {
+    const key = imuCodSessionKey(imuState);
+    imuCodDialogDismissedFor = key;
+    try { sessionStorage.setItem(key, '1'); } catch (_) {}
+  }
+  const dlg = $('imu-cod-dialog');
+  if (dlg?.open) dlg.close();
+}
+$('imu-cod-later')?.addEventListener('click', dismissImuCodDialog);
+$('imu-cod-dialog')?.addEventListener('cancel', () => {
+  if (imuState) {
+    const key = imuCodSessionKey(imuState);
+    imuCodDialogDismissedFor = key;
+    try { sessionStorage.setItem(key, '1'); } catch (_) {}
+  }
+});
+
 function showStartupWarnings() {
   $('startup-check').hidden = $('gain-check-warning').hidden && $('imu-check-warning').hidden
-    && $('overcurrent-check-warning').hidden;
+    && $('imu-cod-warning').hidden && $('overcurrent-check-warning').hidden;
 }
 
 async function checkRuntimeGains() {
@@ -433,6 +509,28 @@ function updateStartupChecks(status) {
       ? t('IMU online. No valid calibration is loaded.', 'IMU 在线，当前没有有效的标定。')
       : t('IMU online. Calibration has not been saved.', 'IMU 在线，尚未保存标定。'));
   }
+  const needsCod = imuReady && imuState && imuState.calibrated && imuState.cod_needed && !imuState.active;
+  $('imu-cod-warning').hidden = !needsCod;
+  const codDialog = $('imu-cod-dialog');
+  if (needsCod) {
+    const boardChanged = imuState.cod_reason === 'board_changed';
+    setText('imu-cod-text', () => boardChanged
+      ? t('A new board or IMU was detected. Please recalibrate the IMU to calibrate gyroscope sensitivity.',
+          '检测到更换了主板或 IMU 传感器，请重新标定 IMU 以校准陀螺仪精度。')
+      : t('IMU has not completed the new gyroscope sensitivity calibration (COD), which may affect rolling stability.',
+          'IMU 尚未完成新版陀螺仪精度校准（COD），可能影响翻滚等动态动作稳定性，建议重新标定一次。'));
+    setText('imu-cod-dialog-desc', () => boardChanged
+      ? t('A different IMU sensor was detected on this robot. Recalibrating the IMU takes about 3 seconds while held upright and still, and ensures accurate attitude and rolling stability.',
+          '检测到当前主板/IMU 与原标定记录不一致。请前往标定页扶稳静置约 3 秒完成一次 IMU 标定，确保陀螺仪灵敏度与零偏准确。')
+      : t('This update adds on-chip gyroscope sensitivity calibration (COD), which greatly improves rolling and dynamic stability. Complete one 3-second IMU calibration to save it permanently (normal walking still works beforehand).',
+          '新版固件新增了 IMU 芯片级陀螺仪灵敏度自校准（COD），可大幅提升翻滚等动态动作稳定性。在标定页静置约 3 秒完成一次即可永久生效（未校准前仍可正常走路）。'));
+    if (codDialog && !codDialog.open && !isImuCodDismissed(imuState)
+        && !document.querySelector('dialog[open]')) {
+      codDialog.showModal();
+    }
+  } else if (codDialog?.open) {
+    codDialog.close();
+  }
   const servoIds = status.servo_ids || [];
   const low = servoIds.filter(id => lowOvercurrent.has(id)).map(id => `ID ${id} (${lowOvercurrent.get(id)} A)`);
   $('overcurrent-check-warning').hidden = !low.length;
@@ -457,7 +555,7 @@ function updateControlsForImuCalibration(){
   document.querySelector('[data-mode="shadow"]').disabled=imuCalibrationActive;
   if(imuCalibrationActive){
     document.querySelectorAll('[data-mode]').forEach(b=>b.disabled=true);
-    for(const id of ['pick','roulade','sitstand','left_kick','right_kick','roller-mode'])$(id).disabled=true;
+    for(const id of ['pick','roulade','headstand','sitstand','left_kick','right_kick','roller-mode'])$(id).disabled=true;
   }
 }
 function keyCommand(){updateMotion();sendCommand();}
@@ -465,10 +563,19 @@ $('voltage-help').onclick=()=>{
   if(keys.size||motion.some(Boolean))zero();
   $('voltage-dialog').showModal();
 };
+$('voice-latency-help').onclick=()=>{
+  if(keys.size||motion.some(Boolean))zero();
+  $('voice-latency-dialog').showModal();
+  renderVoiceLatency();
+  void pollVoiceStatus(true);
+};
+$('robot-profile-trigger')?.addEventListener('click',()=>{
+  if(keys.size||motion.some(Boolean))zero();
+});
 $('walking-help')?.addEventListener('toggle',e=>{if(e.currentTarget.open&&(keys.size||motion.some(Boolean)))zero();});
 window.addEventListener('keydown',e=>{
-  if(e.defaultPrevented||e.target.closest?.('#walking-help, #hardware-check, #voltage-dialog'))return;
-  if(e.code==='Space'&&[ $('voltage-help'), $('servo-current-label'), $('servo-encoder-label'), $('dismiss-control-tip') ].includes(e.target))return;
+  if(e.defaultPrevented||e.target.closest?.('#walking-help, #hardware-check, #voltage-dialog, #voice-latency-dialog, #robot-profile-dialog'))return;
+  if(e.code==='Space'&&[ $('voltage-help'), $('voice-latency-help'), $('servo-current-label'), $('servo-encoder-label'), $('dismiss-control-tip') ].includes(e.target))return;
   if(e.code==='Space'){if(e.target===$('language'))return;e.preventDefault();$('stop').click();return;}
   const k=e.key.toLowerCase();
   if(!e.repeat&&k.length===1&&'wasdqe'.includes(k)){keys.add(k);keyCommand();}
@@ -490,12 +597,13 @@ setInterval(async()=>{if(statusBusy||document.hidden)return;statusBusy=true;try{
 const r=await fetch('/api/status');
 if(!r.ok)throw new Error('Could not read robot status.');
 const s=await r.json();
+window.DuckProfile?.syncFromStatus(s);
 $('rx').textContent=s.feedback_hz.toFixed(1)+' Hz';
 $('rl').textContent=s.inference_hz.toFixed(1)+' Hz';
 $('servos').textContent=(s.servo_ids?.length||0)+'/15';
 showServoAlarms(s.servo_alarms, s.servo_encoder_alarms);
 setText('imu',()=>s.imu_ok?t('online','在线'):t('offline','离线'));
-const mode=s.left_kick?.active?'left_kick':s.right_kick?.active?'right_kick':s.sitstand?.active?s.sitstand.phase:s.mode;
+const mode=s.left_kick?.active?'left_kick':s.right_kick?.active?'right_kick':s.headstand?.active?'headstand':s.sitstand?.active?s.sitstand.phase:s.mode;
 setText('mode',()=>{
   const torque=s.enabled?t(' · enabled',' · 舵机已使能'):t(' · torque off',' · 舵机卸力');
   return t(...(modeLabels[mode]||[mode,mode]))+(mode==='off'&&!s.enabled?'':torque);
@@ -514,24 +622,27 @@ document.querySelectorAll('[data-mode="hold"],[data-mode="policy"]').forEach(b=>
 if(s.roller&&!rollerBusy)showRoller(s.roller.enabled);
 if(!rollerBusy)showActionSettings(s.deployment);
 imuFilters.forEach(([id,key])=>{if(document.activeElement!==$(id)){$(id).value=s.deployment[key];$(id+'-value').textContent=(+$(id).value).toFixed(2);}});
-const recovery=s.recovery, pick=s.pick, roulade=s.roulade, sitstand=s.sitstand, rightKick=s.right_kick;
+const recovery=s.recovery, pick=s.pick, roulade=s.roulade, headstand=s.headstand, sitstand=s.sitstand, rightKick=s.right_kick;
 showPreparation(s.action_preparation?.active);
 const kick=s.left_kick?.active?s.left_kick:rightKick;
-const sitActive=!!sitstand?.active, kickRunning=!!kick?.active;
-sitstandReady=!!sitstand&&!!s.control_ready&&recovery?.phase==='walk'&&!pick?.active&&!roulade?.active&&!kickRunning&&!actionPreparing;
+const sitActive=!!sitstand?.active, kickRunning=!!kick?.active, hsActive=!!headstand?.active;
+sitstandReady=!!sitstand&&!!s.control_ready&&recovery?.phase==='walk'&&!pick?.active&&!roulade?.active&&!hsActive&&!kickRunning&&!actionPreparing;
 showSitstand(sitstand);
+showHeadstand(headstand);
 showKick(kick);
-document.querySelector('[data-mode="policy"]').disabled=!s.control_ready||sitActive||kickRunning;
-$('roller-mode').disabled=rollerBusy||sitActive||kickRunning||actionPreparing;
+document.querySelector('[data-mode="policy"]').disabled=!s.control_ready||sitActive||kickRunning||hsActive;
+$('roller-mode').disabled=rollerBusy||sitActive||kickRunning||hsActive||actionPreparing;
 const upright=(s.mode==='shadow'||s.mode==='policy')&&recovery&&recovery.active&&recovery.phase==='walk';
-$('pick').disabled=actionPreparing||sitActive||kickRunning||!upright||(pick&&pick.active)||(roulade&&roulade.active);
+$('pick').disabled=actionPreparing||sitActive||kickRunning||hsActive||!upright||(pick&&pick.active)||(roulade&&roulade.active);
 $('roulade').disabled=$('pick').disabled;
+$('headstand').disabled=$('headstand').hidden||headstandBusy||actionPreparing||!(hsActive||(headstandLoaded&&!rollerEnabled&&!sitActive&&!kickRunning&&upright&&!(pick&&pick.active)&&!(roulade&&roulade.active)));
 for(const side of ['left','right'])$(side+'_kick').disabled=kickBusy||!s[side+'_kick']||!s.control_ready||$('pick').disabled;
 if(recovery){
   const phaseLabel=()=>{
     const preparingLabel=t(...(actionLabels[s.action_preparation?.action]||['action','动作']));
     return s.action_preparation?.active?t(`Preparing ${preparingLabel}`,`准备${preparingLabel}`)
       :kickRunning?t(...actionLabels[kick.side==='left'?'left_kick':'right_kick'])
+      :hsActive?t(...actionLabels.headstand)
       :sitActive?(sitstand.phase==='sit'?t('Sitting','坐姿'):t('Standing up','正在站起'))
       :roulade?.active?t(...actionLabels.roulade)
       :pick?.active?t(...actionLabels.pick)
@@ -540,7 +651,7 @@ if(recovery){
   setText('recovery-phase',()=>recovery.active?phaseLabel():t('idle','待机'));
   setText('active-model',()=>recovery.active?phaseLabel():'—');
   $('tilt-angle').textContent=recovery.angle_deg==null?'—':recovery.angle_deg.toFixed(1)+'°';
-  const walking=recovery.phase==='walk'&&!actionPreparing&&!kickRunning&&!sitActive&&!roulade?.active&&!pick?.active;
+  const walking=recovery.phase==='walk'&&!actionPreparing&&!kickRunning&&!sitActive&&!hsActive&&!roulade?.active&&!pick?.active;
   setText('recovery-timer',()=>!recovery.active?t('Stopped','已停止'):walking?t('Ready','就绪'):phaseLabel());
 }
 updateControlsForImuCalibration();
@@ -548,3 +659,542 @@ for(const [id,values]of [['acc-values',s.acc_corrected||s.acc],['gyro-values',s.
 setText('command-health',()=>s.control_ready?t('Controls ready.','控制已就绪。'):t('Waiting for feedback.','等待反馈。'));
 if(s.angles)$('joints').innerHTML=s.motors.map((id,i)=>`<tr class="${s.servo_ids.includes(id)?'':'missing'}"><td>${id}</td><td>${s.angles[i].toFixed(1)}</td><td>${s.targets[i].toFixed(1)}</td></tr>`).join('');
 }catch(e){showServoAlarms();showError(e);}finally{statusBusy=false;}},250);
+
+// ---------- Voice latency & diagnostics (independent 2 s poll, zero impact on 50 Hz motion) ----------
+let lastVoiceData = null;
+let voiceStatusBusy = false;
+let voicePingBusy = false;
+const escHtml = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const fmtMs = ms => (ms == null || !Number.isFinite(ms)) ? '—' : (ms >= 1000 ? (ms / 1000).toFixed(2) + ' s' : Math.round(ms) + ' ms');
+const fmtShortMs = ms => (ms == null || !Number.isFinite(ms)) ? '—' : (ms >= 1000 ? (ms / 1000).toFixed(2) + 's' : Math.round(ms) + 'ms');
+const fmtLocalTime = (ts, fallback) => (typeof ts === 'number' && Number.isFinite(ts))
+  ? new Date(ts * 1000).toLocaleTimeString([], {hour12: false}) : (fallback || '—');
+
+const voiceStateLabels = {
+  idle: ['Idle', '待命'],
+  connecting: ['Connecting', '连接中'],
+  listening: ['Listening', '聆听中'],
+  speaking: ['Speaking', '播报中'],
+  disabled: ['Disabled', '已关闭'],
+  waiting_audio: ['Waiting audio', '等待音频设备'],
+  awaiting_binding: ['Awaiting binding', '等待绑定'],
+  awaiting_network: ['Awaiting Wi-Fi', '等待联网'],
+  checking_binding: ['Checking binding', '检查绑定中'],
+  media: ['Web audio active', '网页音频占用'],
+  unconfigured: ['Unconfigured', '未配置'],
+  hardware_error: ['Hardware error', '硬件异常'],
+  ready: ['Ready', '已就绪'],
+  starting: ['Starting', '启动中'],
+  unavailable: ['Unavailable', '不可用'],
+};
+
+function wifiQualityText(q) {
+  if (q === 'good') return t('good', '良好');
+  if (q === 'fair') return t('fair', '一般');
+  if (q === 'poor') return t('weak', '偏弱');
+  return '—';
+}
+
+function bindingPageUrl() {
+  try {
+    const u = new URL('/', location.href);
+    u.port = '';
+    u.searchParams.set('binding', '1');
+    return u.href;
+  } catch {
+    return '/mobile.html?binding=1';
+  }
+}
+
+function diagnosisText(diag, v, lat, ap) {
+  const code = diag?.code || 'idle';
+  const last = lat?.last_turn;
+  const rssi = lat?.wifi?.rssi_dbm;
+  const hwOut = ap?.output_hw_delay_ms ?? ap?.output_latency_ms;
+  const baseMs = lat?.device_baseline_ms;
+  switch (code) {
+    case 'voice_disabled':
+      return t('Voice chat is disabled in settings.', '语音对话当前已关闭。');
+    case 'awaiting_binding':
+      return t('Device is not bound yet. Complete AI voice binding (or switch China/Global region) first.',
+               '设备尚未绑定，请先完成 AI 语音交互绑定（可切换国内/国际版）。');
+    case 'awaiting_network':
+      return t('Waiting for Wi-Fi connection before connecting to the voice cloud.',
+               '正在等待连接 Wi-Fi 网络，联网后会自动接入语音云端。');
+    case 'media_busy':
+      return t('Voice chat is paused while web audio is using the USB sound device.',
+               '网页音频正在占用 USB 声卡，语音对话已暂停，结束后会自动恢复。');
+    case 'starting':
+      return t('Voice service is starting up and opening USB audio…',
+               '语音服务正在启动并连接云端，请稍候…');
+    case 'unconfigured':
+      return t('Voice binding or credentials check failed. Check account binding and app logs.',
+               '语音账号绑定或凭证校验未通过，请检查绑定状态与日志。');
+    case 'audio_unavailable':
+      return t('USB microphone or speaker not ready. Check the USB audio connection.', '未检测到可用的 USB 麦克风或扬声器，请检查 USB 音频连接。');
+    case 'cloud_disconnected':
+      return t('Not connected to the voice cloud. Check Wi-Fi and account binding.', '尚未连接到语音云端，请检查 Wi-Fi 和设备绑定状态。');
+    case 'device_fallback':
+      return t(`Local audio fell back to PortAudio (${fmtMs(ap?.output_latency_ms)} buffer). Restart the app to restore native low-latency audio.`,
+               `本机音频异常回退到了 PortAudio 兼容模式（缓冲 ${fmtMs(ap?.output_latency_ms)}），建议重启应用恢复原生低延迟。`);
+    case 'network_jitter':
+      return t('Downlink network jitter detected during playback. Audio packets arrived late over Wi-Fi / internet.',
+               '播报中途检测到网络抖动：音频包在 Wi-Fi 或公网路上延迟到达，建议靠近路由器或检查网络。');
+    case 'server_stall':
+      return t('Cloud TTS stalled mid-reply (server paused sending audio). Local hardware is healthy; copy diagnostics with Session ID to check cloud logs.',
+               '播报中途出现云端断供（服务端暂停供音，非本机硬件问题）。可点下方「复制诊断信息」带会话 ID 排查云端。');
+    case 'device_slow':
+      return t(`Local playback took ${fmtMs(last?.device_ms)} (prebuffer wait ${fmtMs(last?.prebuf_wait_ms)} + speaker ${fmtMs(last?.hw_delay_ms)}).`,
+               `本机出声偏慢（${fmtMs(last?.device_ms)}：预缓冲等待 ${fmtMs(last?.prebuf_wait_ms)} + 喇叭缓冲 ${fmtMs(last?.hw_delay_ms)}）。`);
+    case 'slow_mcp': {
+      const cm = last?.cloud_metrics || {};
+      const toolMs = Math.max(last?.mcp_ms || 0, cm.tool_ms || 0);
+      const tools = [...new Set([...(last?.mcp_tools || []), ...(cm.tools || [])])].join(', ');
+      return t(`This turn used a tool${tools ? ' (' + tools + ')' : ''} (${fmtMs(toolMs)}), so a longer response time is expected.`,
+               `本轮调用了工具${tools ? '（' + tools + '）' : ''}（耗时 ${fmtMs(toolMs)}），响应变长属正常现象。`);
+    }
+    case 'slow_cloud': {
+      const cm = last?.cloud_metrics;
+      if (cm && cm.server_total_ms != null) {
+        const ranked = [
+          [t('LLM', 'LLM思考'), cm.llm_ms || 0],
+          [t('TTS', 'TTS合成'), cm.tts_ms || 0],
+          [t('VAD+ASR', '停顿+识别'), (cm.vad_ms || 0) + (cm.asr_ms || 0)],
+          [t('Pre-chat', '前置/记忆'), cm.pre_chat_ms || 0],
+        ].sort((a, b) => b[1] - a[1]);
+        const top = ranked[0];
+        return t(`Slowness is on the cloud side (mainly ${top[0]} ${fmtMs(top[1])}; cloud total ${fmtMs(cm.server_total_ms)}, local ${fmtMs(last?.device_ms)}).`,
+                 `偏慢主要在云端（大头在 ${top[0]} ${fmtMs(top[1])}；云端全链路 ${fmtMs(cm.server_total_ms)}，本机出声 ${fmtMs(last?.device_ms)} 正常）。`);
+      }
+      return t(`Slowness is on the cloud side: cloud took ${fmtMs(last?.cloud_ms)}, while local audio was only ${fmtMs(last?.device_ms)}. Copy diagnostics with Session ID to check cloud logs.`,
+               `偏慢主要在云端：云端思考与合成耗时 ${fmtMs(last?.cloud_ms)}，本机音频仅 ${fmtMs(last?.device_ms)}（正常）。可复制下方诊断信息带会话 ID 查云端日志。`);
+    }
+    case 'slow_network': {
+      const cm = last?.cloud_metrics;
+      const cloudPart = cm?.server_total_ms != null ? fmtMs(cm.server_total_ms) : fmtMs(last?.cloud_ms);
+      return t(`High network latency (~${fmtMs(last?.net_est_ms)}; cloud ${cloudPart}, local ${fmtMs(last?.device_ms)}). If connecting cross-region or on weak Wi-Fi, click "Ping cloud" below to re-measure.`,
+               `网络延迟偏高（约 ${fmtMs(last?.net_est_ms)}；云端 ${cloudPart}，本机出声 ${fmtMs(last?.device_ms)} 正常）。跨区连接或 Wi-Fi 波动时偏高，可点下方「测速」复测实时延迟。`);
+    }
+    case 'wifi_weak':
+      return t(`Weak Wi-Fi signal (${rssi} dBm), which can cause slow recognition or choppy speech. Move closer to the router.`,
+               `Wi-Fi 信号偏弱（${rssi} dBm），容易导致响应变慢或播报卡顿，建议靠近路由器。`);
+    case 'device_underrun':
+      return t(`Local playback underflows/starvations detected (${ap?.output_underflows ?? 0} / ${ap?.pcm_starvations ?? 0}).`,
+               `本机播放出现欠载/断流（硬件欠载 ${ap?.output_underflows ?? 0} 次 · 缓冲断流 ${ap?.pcm_starvations ?? 0} 次）。`);
+    case 'idle': {
+      const rtt = lat?.ping?.ok ? lat.ping.rtt_ms : lat?.hello_rtt_ms;
+      if (rtt != null) {
+        return t(`Voice is ready (local → server RTT ${fmtMs(rtt)}). Say the wake word and chat to record the full per-turn breakdown.`,
+                 `语音已就绪，本地到语音服务器延迟 ${fmtMs(rtt)}；唤醒聊一句后这里会自动记录完整全链路拆解。`);
+      }
+      return t('Voice is ready and measuring RTT to the voice server. Say the wake word and chat to record the full per-turn breakdown.',
+               '语音已就绪，正在测量本地到语音服务器延迟；唤醒聊一句后这里会自动记录完整全链路拆解。');
+    }
+    default: {
+      const cm = last?.cloud_metrics;
+      if (cm && last?.e2e_total_ms != null) {
+        const asrTotal = (cm.vad_ms || 0) + (cm.asr_ms || 0);
+        return t(`Healthy: full E2E ${fmtMs(last.e2e_total_ms)} (ASR ${fmtShortMs(asrTotal)} · LLM ${fmtShortMs(cm.llm_ms)} · TTS ${fmtShortMs(cm.tts_ms)} · Local ${fmtShortMs(last.device_ms)}).`,
+                 `响应正常：全链路 ${fmtMs(last.e2e_total_ms)}（识别 ${fmtShortMs(asrTotal)} · LLM ${fmtShortMs(cm.llm_ms)} · TTS ${fmtShortMs(cm.tts_ms)} · 本机 ${fmtShortMs(last.device_ms)}）。`);
+      }
+      return t(`Healthy: latest turn took ${fmtMs(last?.total_ms)} (cloud ${fmtMs(last?.cloud_ms)} + local ${fmtMs(last?.device_ms)}).`,
+               `响应正常：最近一轮总计 ${fmtMs(last?.total_ms)}（云端思考与合成 ${fmtMs(last?.cloud_ms)}，本机出声 ${fmtMs(last?.device_ms)}）。`);
+    }
+  }
+}
+
+function turnTagText(turn) {
+  const tags = [];
+  const toolMs = Math.max(turn.mcp_ms || 0, turn.cloud_metrics?.tool_ms || 0);
+  if (turn.network_jitters > 0) tags.push(t('Net jitter', '网络抖动'));
+  if (turn.server_stalls > 0) tags.push(t('Cloud stall', '云端断供'));
+  if (toolMs >= 50) tags.push(`${t('Tool', '工具')} ${fmtShortMs(toolMs)}`);
+  if (turn.interrupted) tags.push(t('Interrupted', '已打断'));
+  if (!tags.length) tags.push(t('OK', '正常'));
+  return tags.join(' · ');
+}
+
+function formatVadCell(cm) {
+  if (!cm) return '—';
+  if (cm.vad_ms != null) return fmtShortMs(cm.vad_ms);
+  if (cm.asr_mode === 'cloud_vad' || cm.asr_mode === 'cloud_endpoint') return t('Auto', '云端自判');
+  return '—';
+}
+
+function renderVoiceLatency() {
+  const valEl = $('voice-latency');
+  const subEl = $('voice-latency-sub');
+  if (!valEl || !subEl) return;
+  const v = lastVoiceData;
+  if (!v) {
+    valEl.textContent = '—';
+    valEl.removeAttribute('data-severity');
+    subEl.textContent = t('Reading…', '正在读取…');
+    return;
+  }
+  const lat = v.latency || {};
+  const ap = v.audio_playback || {};
+  const diag = lat.diagnosis || {code: 'idle', severity: 'idle'};
+  const last = lat.last_turn;
+  const hwOut = ap.output_hw_delay_ms ?? ap.output_latency_ms;
+  const wifi = lat.wifi;
+
+  // 1. Compact top metric tile (full E2E when server metrics exist, post-STT otherwise).
+  let mainTxt = '—';
+  let subTxt = '';
+  let subParts = null;
+  let subHref = '';
+  let sev = diag.severity || 'ok';
+  if (diag.code === 'voice_disabled') {
+    mainTxt = t('Off', '已关闭');
+    subTxt = t('Voice disabled', '语音未启用');
+    sev = 'muted';
+  } else if (diag.code === 'awaiting_binding' || v.state === 'awaiting_binding') {
+    mainTxt = t('Unbound', '待绑定');
+    subTxt = t('Bind now ↗', '去绑定 ↗');
+    subHref = bindingPageUrl();
+    sev = 'warn';
+  } else if (diag.code === 'awaiting_network' || v.state === 'awaiting_network') {
+    mainTxt = t('No Wi-Fi', '未联网');
+    subTxt = t('Waiting for Wi-Fi', '等待连接 Wi-Fi');
+    sev = 'warn';
+  } else if (diag.code === 'media_busy' || v.state === 'media') {
+    mainTxt = t('Paused', '暂停中');
+    subTxt = t('Web audio active', '网页音频占用中');
+    sev = 'muted';
+  } else if (diag.code === 'starting' || v.state === 'starting' || v.state === 'connecting' || v.state === 'checking_binding') {
+    mainTxt = t('Starting', '连接中');
+    subTxt = t('Starting voice…', '语音服务启动中…');
+    sev = 'muted';
+  } else if (diag.code === 'unconfigured' || v.state === 'unconfigured' || v.state === 'hardware_error') {
+    mainTxt = t('Not ready', '未就绪');
+    subTxt = t('Check binding', '检查绑定或配置');
+    sev = 'bad';
+  } else if (diag.code === 'audio_unavailable' || v.state === 'waiting_audio' || v.state === 'unavailable') {
+    mainTxt = t('N/A', '不可用');
+    subTxt = t('No USB audio', '无 USB 音频');
+    sev = 'bad';
+  } else if (!v.cloud_connected) {
+    mainTxt = t('Offline', '未连云端');
+    subTxt = wifi ? `Wi-Fi ${wifi.rssi_dbm}dBm` : t('Check network', '请检查网络');
+    sev = 'bad';
+  } else if (last && last.cloud_metrics && last.e2e_total_ms != null) {
+    const cm = last.cloud_metrics;
+    mainTxt = fmtMs(last.e2e_total_ms);
+    if (last.e2e_total_ms >= 4000 && diag.code !== 'slow_mcp' && sev === 'warn') sev = 'bad';
+    subParts = [
+      `${t('Cloud', '云端')} ${fmtShortMs(cm.server_total_ms)}`,
+      ...(last.net_est_ms != null ? [`${t('Net', '网络')} ${fmtShortMs(last.net_est_ms)}`] : []),
+      `${t('Local', '本机')} ${fmtShortMs(last.device_ms)}`,
+    ];
+  } else if (last && last.total_ms != null) {
+    mainTxt = fmtMs(last.total_ms);
+    if (last.total_ms >= 3000 && diag.code !== 'slow_mcp' && sev === 'warn') sev = 'bad';
+    subParts = [
+      `${t('Cloud', '云端')} ${fmtShortMs(last.cloud_ms)}`,
+      `${t('Local', '本机')} ${fmtShortMs(last.device_ms)}`,
+    ];
+  } else {
+    mainTxt = t('Ready', '就绪');
+    if (lat.ping?.ok) {
+      subParts = [t(`Server ${fmtShortMs(lat.ping.rtt_ms)}`, `到服务器 ${fmtShortMs(lat.ping.rtt_ms)}`)];
+    } else if (lat.hello_rtt_ms != null) {
+      subParts = [t(`Server ${fmtShortMs(lat.hello_rtt_ms)}`, `到服务器 ${fmtShortMs(lat.hello_rtt_ms)}`)];
+    } else if (lat.ping && lat.ping.ok === false) {
+      subParts = [t('Server ping failed', '测速失败')];
+    } else {
+      subParts = [t('Measuring server…', '测速中…')];
+    }
+  }
+  valEl.textContent = mainTxt;
+  valEl.setAttribute('data-severity', sev);
+  if (subHref) {
+    if (subEl.dataset.renderKey !== `link|${subHref}|${subTxt}`) {
+      subEl.innerHTML = `<a class="voice-bind-link" href="${escHtml(subHref)}" target="_blank" rel="noopener noreferrer">${escHtml(subTxt)}</a>`;
+      subEl.dataset.renderKey = `link|${subHref}|${subTxt}`;
+    }
+  } else if (subParts) {
+    const key = `parts|${subParts.join('|')}`;
+    if (subEl.dataset.renderKey !== key) {
+      subEl.innerHTML = subParts.map(p => `<span class="vlat-part">${escHtml(p)}</span>`).join('<span class="vlat-sep" aria-hidden="true">·</span>');
+      subEl.dataset.renderKey = key;
+    }
+  } else {
+    const key = `text|${subTxt}`;
+    if (subEl.dataset.renderKey !== key) {
+      subEl.textContent = subTxt;
+      subEl.dataset.renderKey = key;
+    }
+  }
+
+  // 2. Detail dialog (render if open or updated).
+  const dlg = $('voice-latency-dialog');
+  if (!dlg || !dlg.open) return;
+
+  const stPair = voiceStateLabels[v.state] || [v.state || '—', v.state || '—'];
+  $('vdiag-state').textContent = t(stPair[0], stPair[1]);
+
+  const banner = $('vdiag-banner');
+  const diagMsg = diagnosisText(diag, v, lat, ap);
+  if (diag.code === 'awaiting_binding' || v.state === 'awaiting_binding') {
+    const href = bindingPageUrl();
+    const linkTxt = t('Bind now ↗', '去绑定 ↗');
+    if (banner.dataset.linkHref !== href || banner.dataset.diagMsg !== diagMsg || banner.dataset.linkText !== linkTxt) {
+      banner.innerHTML = `${escHtml(diagMsg)} <a class="vdiag-bind-link" href="${escHtml(href)}" target="_blank" rel="noopener noreferrer">${escHtml(linkTxt)}</a>`;
+      banner.dataset.linkHref = href;
+      banner.dataset.diagMsg = diagMsg;
+      banner.dataset.linkText = linkTxt;
+    }
+  } else {
+    if (banner.dataset.linkHref) {
+      delete banner.dataset.linkHref;
+      delete banner.dataset.diagMsg;
+      delete banner.dataset.linkText;
+    }
+    banner.textContent = diagMsg;
+  }
+  banner.setAttribute('data-severity', diag.severity || 'idle');
+
+  const barWrap = $('vdiag-bar-wrap');
+  const barEl = $('vdiag-bar');
+  const stagesEl = $('vdiag-stages');
+  const provEl = $('vdiag-providers');
+  const legendEl = $('vdiag-legend');
+  const subTotalEl = $('vdiag-bar-sub');
+  const lblEl = $('vdiag-bar-label');
+
+  if (last && (last.e2e_total_ms > 0 || last.total_ms > 0)) {
+    barWrap.hidden = false;
+    const cm = last.cloud_metrics;
+    if (cm && cm.server_total_ms != null && last.e2e_total_ms != null) {
+      lblEl.textContent = t('Latest turn full breakdown (speech end → speaker)', '最近一轮全链路拆解（说完话 → 喇叭发声）');
+      $('vdiag-bar-total').textContent = fmtMs(last.e2e_total_ms);
+      subTotalEl.textContent = t(`Post-STT ${fmtMs(last.total_ms)}`, `识别后 ${fmtMs(last.total_ms)}`);
+      const p = cm.providers;
+      if (p && (p.asr || p.llm || p.tts)) {
+        const pBits = [];
+        if (p.asr) pBits.push(`ASR:${p.asr}`);
+        if (p.llm) pBits.push(`LLM:${p.llm}`);
+        if (p.tts) pBits.push(`TTS:${p.tts}`);
+        provEl.textContent = pBits.join(' · ');
+        provEl.hidden = false;
+      } else {
+        provEl.hidden = true;
+      }
+
+      const netMs = last.net_est_ms;
+      const toolMs = cm.tool_ms ?? last.mcp_ms ?? 0;
+      const toolNames = [...new Set([...(cm.tools || []), ...(last.mcp_tools || [])])].join(', ');
+      const vadSub = cm.vad_ms != null ? t('Silence end', '静音判停')
+        : (cm.asr_mode === 'cloud_vad' || cm.asr_mode === 'cloud_endpoint') ? t('Cloud endpoint', '云端自判停') : t('Manual/skip', '手动/跳过');
+      const asrSub = cm.voiceprint_ms != null ? `${t('Voiceprint', '声纹')} ${fmtShortMs(cm.voiceprint_ms)}`
+        : (cm.vad_ms == null && (cm.asr_mode === 'cloud_vad' || cm.asr_mode === 'cloud_endpoint'))
+          ? t('Incl. pause', '含云端停顿判停') : t('Speech to text', '语音转文字');
+      const llmSub = cm.llm_ttft_ms != null && Math.abs(cm.llm_ttft_ms - (cm.llm_ms || 0)) >= 20
+        ? `TTFT ${fmtShortMs(cm.llm_ttft_ms)}` : t('First spoken token', '首字思考');
+      const stages = [
+        {cls: 'net', lbl: t('Mic + Net (est.)', '采音+网络(估)'), val: netMs, disp: fmtShortMs(netMs), sub: t('Mic + RTT', '采音+实测RTT')},
+        {cls: 'vad', lbl: t('VAD pause', 'VAD 判停'), val: cm.vad_ms, disp: formatVadCell(cm), sub: vadSub},
+        {cls: 'asr', lbl: t('ASR', 'ASR 识别'), val: cm.asr_ms, disp: fmtShortMs(cm.asr_ms), sub: asrSub},
+        {cls: 'pre', lbl: t('Pre-chat', '前置/意图'), val: cm.pre_chat_ms, disp: fmtShortMs(cm.pre_chat_ms), sub: t('Config/Mem/RAG', '配置/记忆/RAG')},
+        {cls: 'llm', lbl: t('LLM', 'LLM 首字'), val: cm.llm_ms, disp: fmtShortMs(cm.llm_ms), sub: llmSub},
+        {cls: 'tool', lbl: t('Tool / MCP', '工具 / MCP'), val: toolMs, disp: fmtShortMs(toolMs), sub: toolNames || t('No tool call', '未调用工具')},
+        {cls: 'tts', lbl: t('TTS first frame', 'TTS 首包'), val: cm.tts_ms, disp: fmtShortMs(cm.tts_ms), sub: t('First Opus ready', '首帧合成+编码')},
+        {cls: 'pad', lbl: t('Server pad', '服务端垫后'), val: cm.tts_pad_ms, disp: fmtShortMs(cm.tts_pad_ms), sub: 'tts_first_audio_delay'},
+        {cls: 'dev', lbl: t('Local audio', '本机出声'), val: last.device_ms, disp: fmtShortMs(last.device_ms), sub: `${t('Prebuf', '缓冲')} ${fmtShortMs(last.prebuf_wait_ms)} + ${t('Spk', '喇叭')} ${fmtShortMs(last.hw_delay_ms)}`},
+      ];
+      const barSum = Math.max(1, stages.reduce((acc, s) => acc + (s.val > 0 ? s.val : 0), 0));
+      barEl.innerHTML = stages.filter(s => s.val > 0).map(s =>
+        `<span class="vdiag-seg vdiag-seg-${s.cls}" style="flex:${(s.val / barSum).toFixed(4)}" title="${escHtml(s.lbl)}: ${escHtml(s.disp)}"></span>`
+      ).join('');
+      stagesEl.hidden = false;
+      stagesEl.innerHTML = stages.map(s => {
+        const dim = !(s.val > 0);
+        return `<div class="vdiag-stage"><div class="vdiag-stage-lbl"><i class="vdiag-dot vdiag-dot-${s.cls}"></i>${escHtml(s.lbl)}</div><div class="vdiag-stage-val${dim ? ' vdiag-dim' : ''}">${escHtml(s.disp)}</div><div class="vdiag-stage-sub" title="${escHtml(s.sub)}">${escHtml(s.sub)}</div></div>`;
+      }).join('');
+      legendEl.innerHTML = '';
+    } else {
+      lblEl.textContent = t('Latest turn breakdown (post-STT → speaker)', '最近一轮响应拆解（识别后 → 喇叭发声）');
+      $('vdiag-bar-total').textContent = fmtMs(last.total_ms);
+      subTotalEl.textContent = '';
+      provEl.hidden = true;
+      stagesEl.hidden = true;
+      const mcpMs = Math.min(last.mcp_ms || 0, last.cloud_ms || 0);
+      const pureCloudMs = Math.max(0, (last.cloud_ms || 0) - mcpMs);
+      const devMs = Math.max(0, last.device_ms || 0);
+      const sum = Math.max(1, pureCloudMs + mcpMs + devMs);
+      const segs = [
+        `<span class="vdiag-seg vdiag-seg-cloud" style="flex:${(pureCloudMs / sum).toFixed(4)}"></span>`,
+      ];
+      if (mcpMs >= 10) segs.push(`<span class="vdiag-seg vdiag-seg-mcp" style="flex:${(mcpMs / sum).toFixed(4)}"></span>`);
+      segs.push(`<span class="vdiag-seg vdiag-seg-dev" style="flex:${(devMs / sum).toFixed(4)}"></span>`);
+      barEl.innerHTML = segs.join('');
+      const parts = [
+        `<span><i class="vdiag-dot vdiag-dot-cloud"></i>${t('Cloud (LLM+TTS)', '云端(LLM+TTS)')}: <b>${fmtMs(pureCloudMs)}</b></span>`,
+      ];
+      if (mcpMs >= 10) {
+        parts.push(`<span><i class="vdiag-dot vdiag-dot-mcp"></i>${t('Device tool (MCP)', '设备工具(MCP)')}: <b>${fmtMs(mcpMs)}</b></span>`);
+      }
+      parts.push(`<span><i class="vdiag-dot vdiag-dot-dev"></i>${t('Local audio', '本机出声')}: <b>${fmtMs(devMs)}</b> (${t('prebuf', '预缓冲')} ${fmtShortMs(last.prebuf_wait_ms)} + ${t('speaker', '喇叭')} ${fmtShortMs(last.hw_delay_ms)})</span>`);
+      legendEl.innerHTML = parts.join('');
+    }
+  } else {
+    barWrap.hidden = true;
+  }
+
+  const backendLabel = ap.audio_backend === 'native_alsa'
+    ? `<b>${t('Native ALSA (low-latency)', '原生低延迟 (ALSA)')}</b>`
+    : ap.audio_backend === 'portaudio'
+      ? `<b class="vdiag-warn-txt">${t('PortAudio fallback', 'PortAudio 兼容回退')}</b>`
+      : '—';
+  const aecStr = ap.aec_delay_ms != null ? `${ap.aec_delay_ms} ms` : '—';
+  $('vdiag-audio-kv').innerHTML = [
+    `${t('Engine', '引擎')}: ${backendLabel}`,
+    `${t('Speaker / Mic', '喇叭 / 麦')}: <b>${fmtShortMs(hwOut)} / ${fmtShortMs(ap.input_latency_ms)}</b>`,
+    `${t('Prebuffer / AEC loop', '预缓冲 / 回声环路')}: <b>${fmtShortMs(ap.prebuffer_ms)} / ${escHtml(aecStr)}</b>`,
+  ].join('<br>');
+
+  const regionName = lat.region === 'cn' ? t('China (cn)', '中国区')
+    : lat.region === 'global' ? t('Global', '国际区') : (lat.region || '—');
+  const cloudBadge = v.cloud_connected
+    ? `<b>${t('Online', '已连接')}</b> (${escHtml(regionName)})`
+    : `<b class="vdiag-bad-txt">${t('Disconnected', '未连接')}</b>${lat.region ? ` (${escHtml(regionName)})` : ''}`;
+  const wifiStr = wifi
+    ? `Wi-Fi: <b class="${wifi.quality === 'poor' ? 'vdiag-warn-txt' : ''}">${wifi.rssi_dbm} dBm</b> (${wifiQualityText(wifi.quality)})`
+    : (v.onboarding?.ipv4 ? `${t('Device IP', '设备 IP')}: <b>${escHtml(v.onboarding.ipv4)}</b>`
+      : `Wi-Fi: <b>${v.onboarding?.wifi_connected ? t('Connected', '已连接') : '—'}</b>`);
+  const rttParts = [];
+  if (lat.hello_rtt_ms != null) rttParts.push(`${t('Wake RTT', '建连')} <b>${fmtShortMs(lat.hello_rtt_ms)}</b>`);
+  else if (lat.mqtt_connect_ms != null) rttParts.push(`MQTT <b>${fmtShortMs(lat.mqtt_connect_ms)}</b>`);
+  if (lat.ping?.ok) rttParts.push(`${t('Ping', '测速')} <b>${fmtShortMs(lat.ping.rtt_ms)}</b>`);
+  $('vdiag-net-kv').innerHTML = [
+    `${t('Cloud', '云端')}: ${cloudBadge}`,
+    wifiStr,
+    `${t('Network RTT', '网络延迟')}: ${rttParts.length ? rttParts.join(' · ') : '—'}`,
+  ].join('<br>');
+
+  const stalls = lat.server_stalls || 0;
+  const jitters = lat.network_jitters || 0;
+  const uf = ap.output_underflows ?? 0;
+  const of = ap.input_overflows ?? 0;
+  $('vdiag-stab-kv').innerHTML = [
+    `${t('Cloud stalls', '云端断供')}: <b class="${stalls ? 'vdiag-warn-txt' : ''}">${stalls}</b>`,
+    `${t('Network jitter', '网络抖动')}: <b class="${jitters ? 'vdiag-warn-txt' : ''}">${jitters}</b>`,
+    `${t('Local under/overrun', '本机欠载/溢出')}: <b class="${(uf || of) ? 'vdiag-warn-txt' : ''}">${uf} / ${of}</b> (${t('max gap', '最大间隔')} ${fmtShortMs(ap.max_callback_gap_ms)})`,
+  ].join('<br>');
+
+  $('vdiag-sid').textContent = lat.session_id ? `Session: ${lat.session_id}` : '';
+
+  const turns = lat.recent_turns || [];
+  const hasFull = turns.some(x => x.cloud_metrics && x.cloud_metrics.server_total_ms != null);
+  const thead = $('vdiag-turns-head');
+  const tbody = $('vdiag-turns');
+  if (hasFull) {
+    thead.innerHTML = `<tr><th>${t('Time', '时间')}</th><th>${t('Full E2E', '全链路')}</th><th>${t('Net', '网络')}</th><th>VAD</th><th>ASR</th><th>${t('Pre', '前置')}</th><th>LLM</th><th>${t('Tool', '工具')}</th><th>TTS</th><th>${t('Pad', '垫后')}</th><th>${t('Local', '本机')}</th><th>${t('Tag', '状态')}</th></tr>`;
+    tbody.innerHTML = turns.map(item => {
+      const m = item.cloud_metrics;
+      if (m && m.server_total_ms != null) {
+        const toolMs = m.tool_ms ?? item.mcp_ms ?? 0;
+        return `<tr><td>${escHtml(fmtLocalTime(item.at_ts, item.at))}</td><td><b>${escHtml(fmtMs(item.e2e_total_ms))}</b></td><td>${escHtml(fmtShortMs(item.net_est_ms))}</td><td>${escHtml(formatVadCell(m))}</td><td>${escHtml(fmtShortMs(m.asr_ms))}</td><td>${escHtml(fmtShortMs(m.pre_chat_ms))}</td><td>${escHtml(fmtShortMs(m.llm_ms))}</td><td>${escHtml(fmtShortMs(toolMs))}</td><td>${escHtml(fmtShortMs(m.tts_ms))}</td><td>${escHtml(fmtShortMs(m.tts_pad_ms))}</td><td>${escHtml(fmtShortMs(item.device_ms))}</td><td>${escHtml(turnTagText(item))}</td></tr>`;
+      }
+      return `<tr><td>${escHtml(fmtLocalTime(item.at_ts, item.at))}</td><td><b>${escHtml(fmtMs(item.total_ms))}</b></td><td>—</td><td>—</td><td>—</td><td>—</td><td colspan="4">${t('Cloud', '云端')} ${escHtml(fmtMs(item.cloud_ms))}</td><td>${escHtml(fmtShortMs(item.device_ms))}</td><td>${escHtml(turnTagText(item))}</td></tr>`;
+    }).join('');
+  } else {
+    thead.innerHTML = `<tr><th>${t('Time', '时间')}</th><th>${t('Total', '总响应')}</th><th>${t('Cloud (LLM+TTS)', '云端(LLM+TTS)')}</th><th>${t('Local', '本机出声')}</th><th>${t('Tag', '状态')}</th></tr>`;
+    if (!turns.length) {
+      tbody.innerHTML = `<tr><td colspan="5" class="vdiag-empty">${t('No dialogue turns yet. Say the wake word and ask a question to record latency.', '暂无对话记录，唤醒说一句话后会自动记录各段延迟。')}</td></tr>`;
+    } else {
+      tbody.innerHTML = turns.map(item =>
+        `<tr><td>${escHtml(fmtLocalTime(item.at_ts, item.at))}</td><td><b>${escHtml(fmtMs(item.total_ms))}</b></td><td>${escHtml(fmtMs(item.cloud_ms))}</td><td>${escHtml(fmtMs(item.device_ms))}</td><td>${escHtml(turnTagText(item))}</td></tr>`
+      ).join('');
+    }
+  }
+}
+
+async function pollVoiceStatus(force = false) {
+  if (voiceStatusBusy || (!force && document.hidden)) return;
+  voiceStatusBusy = true;
+  try {
+    const r = await fetch('/api/voice/status', {cache: 'no-store'});
+    if (!r.ok) return;
+    lastVoiceData = await r.json();
+    renderVoiceLatency();
+  } catch (_) {
+    // Keep last known voice diagnostics without disturbing motion controls.
+  } finally {
+    voiceStatusBusy = false;
+  }
+}
+
+$('voice-ping-btn')?.addEventListener('click', async () => {
+  if (voicePingBusy) return;
+  voicePingBusy = true;
+  const btn = $('voice-ping-btn');
+  const msg = $('voice-ping-msg');
+  btn.disabled = true;
+  msg.textContent = t('Testing…', '正在测速…');
+  try {
+    const r = await fetch('/api/voice/ping', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'});
+    const res = await r.json();
+    if (res.ok) {
+      msg.textContent = t(`${fmtMs(res.rtt_ms)} (${res.host})`, `${fmtMs(res.rtt_ms)}（${res.host}）`);
+    } else {
+      msg.textContent = t(`Failed: ${res.error || 'timeout'}`, `测速失败：${res.error || '超时'}`);
+    }
+    await pollVoiceStatus(true);
+  } catch (_) {
+    msg.textContent = t('Request failed', '请求失败');
+  } finally {
+    btn.disabled = false;
+    voicePingBusy = false;
+  }
+});
+
+$('voice-copy-btn')?.addEventListener('click', async () => {
+  const v = lastVoiceData || {};
+  const payload = {
+    copied_at: new Date().toISOString(),
+    device_id: v.device_id || '',
+    state: v.state || '',
+    cloud_connected: !!v.cloud_connected,
+    volume: v.volume,
+    audio_playback: v.audio_playback || {},
+    latency: v.latency || {},
+  };
+  const text = JSON.stringify(payload, null, 2);
+  let ok = false;
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      ok = true;
+    }
+  } catch (_) {}
+  if (!ok) {
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      $('voice-latency-dialog').appendChild(ta);
+      ta.select();
+      ok = document.execCommand('copy');
+      ta.remove();
+    } catch (_) {}
+  }
+  const msg = $('voice-ping-msg');
+  msg.textContent = ok ? t('Diagnostics copied.', '已复制诊断信息，可直接粘贴发给技术支持。')
+    : t('Copy failed; please take a screenshot.', '复制失败，请直接截图本窗口。');
+});
+
+$('vdiag-guide-btn')?.addEventListener('click', () => {
+  const guide = $('vdiag-guide');
+  const btn = $('vdiag-guide-btn');
+  if (!guide || !btn) return;
+  const open = guide.hidden;
+  guide.hidden = !open;
+  btn.setAttribute('aria-expanded', String(open));
+});
+$('language')?.addEventListener('click', () => { renderVoiceLatency(); });
+document.addEventListener('visibilitychange', () => { if (!document.hidden) void pollVoiceStatus(true); });
+void pollVoiceStatus(true);
+setInterval(() => { void pollVoiceStatus(false); }, 2000);

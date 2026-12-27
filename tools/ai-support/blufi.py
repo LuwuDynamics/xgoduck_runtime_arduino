@@ -1,7 +1,12 @@
 """BlueZ GATT peripheral for provisioning only; never accepts motion commands."""
 import asyncio
 import contextlib
+import ctypes
+import os
+import socket
+import struct
 import threading
+import time
 from pathlib import Path
 from dbus_next import BusType, DBusError
 from dbus_next.aio import MessageBus
@@ -16,6 +21,159 @@ AD = ROOT + '/advertisement0'
 UUID = '0000{}-0000-1000-8000-00805f9b34fb'
 READ = PropertyAccess.READ
 WRITE = PropertyAccess.WRITE
+
+AF_BLUETOOTH = 31
+BTPROTO_HCI = 1
+HCI_DEV_NONE = 0xFFFF
+HCI_CHANNEL_CONTROL = 3
+MGMT_EV_CMD_COMPLETE = 0x0001
+MGMT_EV_CMD_STATUS = 0x0002
+MGMT_OP_READ_ADV_FEATURES = 0x003D
+MGMT_OP_REMOVE_ADVERTISING = 0x003F
+MGMT_OP_ADD_EXT_ADV_PARAMS = 0x0054
+MGMT_OP_ADD_EXT_ADV_DATA = 0x0055
+MGMT_ADV_FLAG_CONNECTABLE = 1 << 0
+MGMT_ADV_FLAG_DISCOV = 1 << 1
+MGMT_ADV_PARAM_INTERVALS = 1 << 14
+MGMT_ADV_PREFERRED_INSTANCE = 1
+
+
+def build_adv_data(name, service_uuid16=0xFFFF):
+    """Build legacy ADV_IND payload containing both 16-bit Service UUID and Local Name.
+
+    BlueZ's D-Bus LEAdvertisement1 forces LocalName into SCAN_RSP, which causes
+    macOS Web Bluetooth choosers to show 'Unknown or Unsupported Device' whenever
+    a new RPA address is uncached. Putting Complete Local Name (0x09) directly in
+    ADV_IND matches ESP32 firmware while staying within the 31-byte legacy limit
+    (kernel adds 3-byte Flags, leaving 28 bytes).
+    """
+    encoded = name.encode('utf-8')
+    svc = bytes([3, 0x03, service_uuid16 & 0xFF, (service_uuid16 >> 8) & 0xFF])
+    max_name = 28 - len(svc) - 2
+    if len(encoded) <= max_name:
+        name_field = bytes([1 + len(encoded), 0x09]) + encoded
+    else:
+        short = encoded[:max_name]
+        name_field = bytes([1 + len(short), 0x08]) + short
+    return svc + name_field
+
+
+def parse_adv_features(payload):
+    if len(payload) < 8:
+        raise OSError('Truncated MGMT read_adv_features response.')
+    supported_flags, max_adv_len, max_scan_len, max_instances, num_instances = struct.unpack_from('<IBBBB', payload, 0)
+    instances = list(payload[8:8 + num_instances])
+    return dict(
+        supported_flags=supported_flags,
+        max_adv_len=max_adv_len,
+        max_scan_len=max_scan_len,
+        max_instances=max_instances,
+        instances=instances,
+    )
+
+
+class MgmtAdvertisement:
+    """Register legacy ADV_IND with Complete Local Name via Linux kernel BT MGMT."""
+    def __init__(self, name, hci_index=0, preferred_instance=MGMT_ADV_PREFERRED_INSTANCE):
+        self.name = name
+        self.hci_index = int(hci_index)
+        self.preferred_instance = int(preferred_instance)
+        self.instance = None
+        self._sock = None
+        self._lock = threading.Lock()
+
+    def _open_socket(self):
+        sock = socket.socket(AF_BLUETOOTH, socket.SOCK_RAW, BTPROTO_HCI)
+        try:
+            libc = ctypes.CDLL('libc.so.6', use_errno=True)
+            addr = struct.pack('<HHH', AF_BLUETOOTH, HCI_DEV_NONE, HCI_CHANNEL_CONTROL)
+            if libc.bind(sock.fileno(), addr, len(addr)) != 0:
+                err = ctypes.get_errno()
+                raise OSError(err, os.strerror(err))
+            sock.settimeout(2.0)
+            return sock
+        except Exception:
+            sock.close()
+            raise
+
+    def _cmd(self, opcode, payload=b''):
+        if self._sock is None:
+            raise OSError('MGMT socket is closed.')
+        self._sock.send(struct.pack('<HHH', opcode, self.hci_index, len(payload)) + payload)
+        deadline = time.monotonic() + 2.5
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f'MGMT opcode 0x{opcode:04x} timed out.')
+            self._sock.settimeout(remaining)
+            pkt = self._sock.recv(1024)
+            if len(pkt) < 9:
+                continue
+            ev, idx, plen = struct.unpack_from('<HHH', pkt, 0)
+            if idx != self.hci_index or ev not in (MGMT_EV_CMD_COMPLETE, MGMT_EV_CMD_STATUS):
+                continue
+            cmd_op, status = struct.unpack_from('<HB', pkt, 6)
+            if cmd_op == opcode:
+                return status, pkt[9:6 + plen]
+
+    def start(self):
+        with self._lock:
+            self._close_unlocked()
+            self._sock = self._open_socket()
+            try:
+                st, feat_raw = self._cmd(MGMT_OP_READ_ADV_FEATURES)
+                if st != 0:
+                    raise OSError(f'MGMT read_adv_features failed: status={st}')
+                feat = parse_adv_features(feat_raw)
+                required = MGMT_ADV_FLAG_CONNECTABLE | MGMT_ADV_FLAG_DISCOV
+                if feat['max_instances'] < 1 or (feat['supported_flags'] & required) != required:
+                    raise OSError('Controller lacks required MGMT advertising capabilities.')
+                instance = min(self.preferred_instance, feat['max_instances'])
+                if instance in feat['instances']:
+                    self._cmd(MGMT_OP_REMOVE_ADVERTISING, struct.pack('<B', instance))
+                flags = required | MGMT_ADV_PARAM_INTERVALS
+                # 32 * 0.625ms = 20ms, 64 * 0.625ms = 40ms (matches ESP32 BluFi).
+                params = struct.pack('<BIHHIIb', instance, flags, 0, 0, 32, 64, 0x7F)
+                st_p, _ = self._cmd(MGMT_OP_ADD_EXT_ADV_PARAMS, params)
+                if st_p != 0:
+                    raise OSError(f'MGMT add_ext_adv_params failed: status={st_p}')
+                adv = build_adv_data(self.name)
+                data = struct.pack('<BBB', instance, len(adv), 0) + adv
+                st_d, _ = self._cmd(MGMT_OP_ADD_EXT_ADV_DATA, data)
+                if st_d != 0:
+                    with contextlib.suppress(Exception):
+                        self._cmd(MGMT_OP_REMOVE_ADVERTISING, struct.pack('<B', instance))
+                    raise OSError(f'MGMT add_ext_adv_data failed: status={st_d}')
+                self.instance = instance
+            except Exception:
+                self._close_unlocked()
+                raise
+
+    def is_active(self):
+        with self._lock:
+            if self._sock is None or self.instance is None:
+                return False
+            try:
+                st, feat_raw = self._cmd(MGMT_OP_READ_ADV_FEATURES)
+                if st != 0:
+                    return False
+                return self.instance in parse_adv_features(feat_raw)['instances']
+            except Exception:
+                return False
+
+    def stop(self):
+        with self._lock:
+            if self._sock is not None and self.instance is not None:
+                with contextlib.suppress(Exception):
+                    self._cmd(MGMT_OP_REMOVE_ADVERTISING, struct.pack('<B', self.instance))
+            self.instance = None
+            self._close_unlocked()
+
+    def _close_unlocked(self):
+        if self._sock is not None:
+            with contextlib.suppress(Exception):
+                self._sock.close()
+            self._sock = None
 
 
 async def close_bus(bus):
@@ -152,6 +310,26 @@ class Write(Characteristic):
             raise DBusError('org.bluez.Error.InvalidValueLength', 'Invalid BluFi packet.')
 
 
+class DeviceName(Characteristic):
+    """Read-only BluFi device name for clients whose OS hides GAP 0x1800 (e.g. macOS CoreBluetooth)."""
+    def __init__(self, name):
+        # Strictly read-only so iOS BlufiPlugin's property-based write/notify lookup skips it.
+        super().__init__(UUID.format('ff03'), ['read'])
+        self.value = name.encode('utf-8')
+
+    @dbus_property(access=READ)
+    def Value(self) -> 'ay':
+        return self.value
+
+    @method()
+    def ReadValue(self, options: 'a{sv}') -> 'ay':
+        offset_variant = options.get('offset')
+        offset = int(offset_variant.value) if offset_variant is not None else 0
+        if offset < 0 or offset > len(self.value):
+            raise DBusError('org.bluez.Error.InvalidOffset', 'Invalid read offset.')
+        return self.value[offset:]
+
+
 class Peripheral:
     def __init__(self, identity, wifi, emit):
         self.name = 'XGO-Duck' + identity_bytes(identity).hex()[-4:].upper()
@@ -160,7 +338,8 @@ class Peripheral:
         self.bus = self.adapter = self.session = None
         self.owner = None
         self.paths = []
-        self.gatt_registered = self.ad_registered = False
+        self.gatt_registered = self.ad_registered = self.mgmt_ad_registered = False
+        self.mgmt_ad = None
 
     @property
     def busy(self):
@@ -184,13 +363,28 @@ class Peripheral:
                                        serial_number=self.serial_number)
                 notify.session = self.session
                 for path, obj in [(SERVICE, Service()), (SERVICE + '/write', Write(self.session)),
-                                  (SERVICE + '/notify', notify), (AD, Advertisement(self.name))]:
+                                  (SERVICE + '/notify', notify), (SERVICE + '/name', DeviceName(self.name))]:
                     self.bus.export(path, obj)
                     self.paths.append(path)
                 await self.adapter.get_interface('org.bluez.GattManager1').call_register_application(ROOT, {})
                 self.gatt_registered = True
-                await self.adapter.get_interface('org.bluez.LEAdvertisingManager1').call_register_advertisement(AD, {})
-                self.ad_registered = True
+                # Prefer kernel MGMT advertising on real system bus so Complete Local Name (0x09)
+                # rides in ADV_IND (first-scan visibility on macOS Chrome even with Privacy=device).
+                # Fall back to BlueZ D-Bus LEAdvertisement1 in private test buses or non-root envs.
+                if not os.environ.get('DBUS_SYSTEM_BUS_ADDRESS'):
+                    mgmt = MgmtAdvertisement(self.name)
+                    try:
+                        await asyncio.to_thread(mgmt.start)
+                        self.mgmt_ad = mgmt
+                        self.mgmt_ad_registered = True
+                    except Exception:
+                        with contextlib.suppress(Exception):
+                            await asyncio.to_thread(mgmt.stop)
+                if not self.mgmt_ad_registered:
+                    self.bus.export(AD, Advertisement(self.name))
+                    self.paths.append(AD)
+                    await self.adapter.get_interface('org.bluez.LEAdvertisingManager1').call_register_advertisement(AD, {})
+                    self.ad_registered = True
             return True
         except (Exception, asyncio.CancelledError):
             await self.stop()
@@ -206,6 +400,9 @@ class Peripheral:
                 dbus = self.bus.get_proxy_object('org.freedesktop.DBus', '/org/freedesktop/DBus', intro)
                 owner = await dbus.get_interface('org.freedesktop.DBus').call_get_name_owner(BLUEZ)
                 powered = await self.adapter.get_interface('org.bluez.Adapter1').get_powered()
+                if self.mgmt_ad_registered:
+                    active = self.mgmt_ad is not None and await asyncio.to_thread(self.mgmt_ad.is_active)
+                    return owner == self.owner and powered and active
                 manager = self.adapter.get_interface('org.bluez.LEAdvertisingManager1')
                 return owner == self.owner and powered and await manager.get_active_instances() > 0
         except Exception:
@@ -214,6 +411,11 @@ class Peripheral:
     async def stop(self):
         if self.session is not None:
             await self.session.close()
+        if self.mgmt_ad is not None:
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(asyncio.to_thread(self.mgmt_ad.stop), 2)
+            self.mgmt_ad = None
+        self.mgmt_ad_registered = False
         if self.adapter is not None:
             for registered, interface, method_name, path in [
                 (self.ad_registered, 'org.bluez.LEAdvertisingManager1', 'call_unregister_advertisement', AD),
@@ -260,6 +462,7 @@ class SetupManager:
             self.state.update(event=event, event_id=self.state['event_id'] + 1)
             if event == 'provisioned':
                 self.setup_completed = True
+                self._network_due = 0.0
 
     def snapshot(self):
         with self.lock:
@@ -308,7 +511,8 @@ class SetupManager:
                     with self.lock:
                         self.state['network'] = network
                         desired, advertising = self.desired, self.state['advertising']
-                        interval = self.active_poll_s if (desired or advertising or not connected) else self.idle_poll_s
+                        # Continuous advertising alone should not keep nmcli polling at setup speed.
+                        interval = self.active_poll_s if not connected or self.peripheral.busy else self.idle_poll_s
                         if self._network_due == due:
                             self._network_due = now + interval
                 if advertising and not await self.peripheral.healthy():

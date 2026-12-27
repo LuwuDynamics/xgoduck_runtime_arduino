@@ -20,6 +20,7 @@ BUTTON_NAMES = ('south', 'east', 'north', 'west', 'lb', 'rb', 'back', 'start', '
 ROLLER_YAW_LIMIT = .45
 TWIST_KEEP = .75
 TWIST_ZERO_EPS = .02
+AUTO_NEUTRAL_S = .35
 
 
 def motion_from_input(data, roller=False):
@@ -37,6 +38,10 @@ class GamepadControl:
     def __init__(self, controller, client, bindings_path=None, *, play_sound=None, on_action=None):
         self.controller, self.client = controller, client
         self.enabled = False
+        self.auto_pending = False
+        self._neutral_since = None
+        self._pending_id = None
+        self._manual_stop_id = None
         self.wait_for_neutral = False
         self.identity = None
         self.buttons = {}
@@ -66,7 +71,8 @@ class GamepadControl:
 
     def status(self):
         with self.controller.lock:
-            return dict(enabled=self.enabled, error=self.error, source=self.controller.input_source,
+            return dict(enabled=self.enabled, auto_pending=self.auto_pending,
+                        error=self.error, source=self.controller.input_source,
                         bindings=dict(self.bindings), learning=self.learning['action'] if self.learning else None,
                         binding_message=self.binding_message, roller_mode=self.controller.roller_mode,
                         sound_error=self.sound_error)
@@ -118,6 +124,8 @@ class GamepadControl:
             data = response.json()['input']
             if not self.ready(data):
                 raise ValueError('Connect a supported gamepad first.')
+            self._manual_stop_id = data['id']
+            self._clear_pending()
             self.learning = dict(action=action, id=data['id'], until=time.monotonic()+15,
                                  released=not any(data['buttons'].values()),
                                  counts=dict(data.get('button_presses', {})))
@@ -174,9 +182,16 @@ class GamepadControl:
             smoothed.append(0. if goal == 0. and abs(value) < TWIST_ZERO_EPS else value)
         return smoothed
 
-    def release(self, reason='', stop=True):
+    def _clear_pending(self):
+        self.auto_pending = False
+        self._neutral_since = self._pending_id = None
+
+    def release(self, reason='', stop=True, *, manual=False):
         with self.controller.lock:
             active = self.enabled
+            if manual and (active or self.auto_pending):
+                self._manual_stop_id = self.identity if active else self._pending_id
+            self._clear_pending()
             self.enabled = False
             self.reset_motion()
             self.error = reason
@@ -189,7 +204,7 @@ class GamepadControl:
         if not isinstance(enabled, bool):
             raise ValueError('enabled must be true or false.')
         if not enabled:
-            self.release()
+            self.release(manual=True)
             return
         response = self.client.get('/status')
         response.raise_for_status()
@@ -203,14 +218,45 @@ class GamepadControl:
                 raise ValueError('Finish or cancel button binding first.')
             if self.controller.mode in ('calibrate', 'servo_debug'):
                 raise ValueError('Exit calibration or servo setup first.')
-            if self.controller.input_source == 'web':
-                self.controller.twist = [0.] * 3
-                self.controller.generation += 1
-                self.controller.input_source = 'gamepad'
-            self.wait_for_neutral = False
-            self.reset_motion()
-            self.identity, self.buttons = data['id'], dict(data['buttons'])
-            self.enabled, self.error = True, ''
+            self._take_control(data)
+
+    def _take_control(self, data):
+        # Select the input source only. Arming requires a later button edge.
+        if self.controller.input_source == 'web':
+            self.controller.twist = [0.] * 3
+            self.controller.generation += 1
+            self.controller.input_source = 'gamepad'
+        self._clear_pending()
+        self._manual_stop_id = None
+        self.wait_for_neutral = False
+        self.reset_motion()
+        self.identity, self.buttons = data['id'], dict(data['buttons'])
+        self.enabled, self.error = True, ''
+
+    def _auto_enable(self, data):
+        c = self.controller
+        if (not self.ready(data) or not data.get('auto_enable')
+                or data['id'] == self._manual_stop_id or c.input_source != 'web'
+                or c.mode not in ('off', 'shadow') or c.arm_pending
+                or (c.feedback and c.feedback.enabled)):
+            self._clear_pending()
+            return
+        if self._pending_id != data['id']:
+            self._clear_pending()
+            self._pending_id = data['id']
+        self.auto_pending = True
+        self.error = ''
+        # Require fresh, consecutive zero samples after the reader's deadzone.
+        # A stick held at power-on is never used as a calibration reference.
+        axes = data.get('axes', {})
+        if (any(axes.get(k) != 0 for k in ('lx', 'ly', 'rx', 'ry'))
+                or 'buttons' not in data or any(data['buttons'].values())):
+            self._neutral_since = None
+            return
+        if self._neutral_since is None:
+            self._neutral_since = data['stamp']
+        elif data['stamp'] - self._neutral_since >= AUTO_NEUTRAL_S:
+            self._take_control(data)
 
     def _run_binding(self, action):
         controller = self.controller
@@ -268,9 +314,10 @@ class GamepadControl:
                 self.capture(data)
                 return
             if not self.enabled:
+                self._auto_enable(data)
                 return
             if not self.ready(data) or data.get('id') != self.identity:
-                self.release('Controller disconnected. Reconnect and enable control again.')
+                self.release('Controller disconnected.')
                 return
             if self.controller.mode in ('calibrate', 'servo_debug'):
                 self.release('Gamepad control paused for calibration or servo setup.', stop=False)
@@ -349,16 +396,17 @@ class GamepadControl:
         return r.json()['input']
 
     def run(self):
-        while not self.stop_event.wait(.05):
-            if not self.enabled and not self.learning:
-                continue
+        while not self.stop_event.wait(.05 if self.enabled or self.learning or self.auto_pending else .25):
             try:
                 self.consume(self._poll_input())
             except Exception:
                 with self.controller.lock:
+                    self._clear_pending()
+                    if not self.enabled and not self.learning:
+                        continue
                     self.learning = None
                     self.binding_message = 'Gamepad service disconnected.'
-                self.release('Gamepad service disconnected. Control stopped.')
+                    self.release('Gamepad service disconnected. Control stopped.')
 
     def close(self):
         self.stop_event.set()
@@ -418,7 +466,7 @@ def register_gamepad(ui, controller, *, play_sound=None, on_action=None):
                     control.configure(body)
                 else:
                     if path in ('connect', 'disconnect', 'forget', 'select'):
-                        control.release()
+                        control.release(manual=True)
                     r = client.post('/' + path, json=body, timeout=10)
                     if r.status_code != 200:
                         raise ValueError(r.json().get('error', 'Bluetooth operation failed.'))

@@ -41,12 +41,14 @@ class WebControlTest(unittest.TestCase):
     def setUp(self):
         c = self.c = Controller.__new__(Controller)
         c.lock = threading.RLock()
+        c.stop_event = threading.Event()
         c.servo_op_lock = threading.Lock()
         c.cal_op_lock = threading.Lock()
         c.policy_lock = threading.RLock()
         c.mode = 'hold'
         c.generation = c.seq = c.sent = c.inferred = 0
         c.arm_pending = False
+        c._hold_ramp = None
         # AI-layer compatibility attributes.
         c.input_source = 'web'
         c.fault_hold = False
@@ -57,7 +59,7 @@ class WebControlTest(unittest.TestCase):
         c.web_time = time.monotonic() - 3600
         c.rx_time = time.monotonic()
         c.feedback = SimpleNamespace(imu_ok=True, sample_us=123, angles=[0.] * 15, enabled=True,
-                                     flags=3, mask=wire.ALL_MASK, command_seq=0,
+                                     flags=3, mask=wire.ALL_MASK, command_seq=0, servo_errors=None,
                                      command_age_us=10000, imu_us=0, work_us=0,
                                      calibrating=False, servo_debugging=False, targets=[0.] * 15)
         c._servo_feedback_history = collections.deque(maxlen=controller.SERVO_FEEDBACK_GRACE_FRAMES + 1)
@@ -72,6 +74,13 @@ class WebControlTest(unittest.TestCase):
         c._last_policy_file = None
         c.heading = HeadingHold()
         c._imu_job, c._imu_record = {'active': False}, None
+        c._imu_cod_supported = False
+        c._imu_recovery = None
+        c._imu_recovery_history = collections.deque(maxlen=controller.IMU_RECOVERY_BREAKER_MAX + 2)
+        c._imu_recovery_count = 0
+        c._imu_recovery_last_at = c._imu_recovery_last_outcome = None
+        c._getup_handoff_wait_s = 0.
+        c._reset_getup_stall_locked()
         c.action_preparation = c._action_first_target = None
         c.roulade_until, c._roulade_alpha = 0., None
         c.roulade_pending = False
@@ -83,6 +92,14 @@ class WebControlTest(unittest.TestCase):
         c._roller_stride = None
         c.sitstand_phase, c.sitstand_until = 'idle', 0.
         c.kick_until, c.kick_side = 0., None
+        c.headstand_active = False
+        c._headstand_started_at = 0.0
+        c._headstand_achieved = False
+        c._headstand_achieve_s = 0.0
+        c._headstand_collapse_s = 0.0
+        c._headstand_lost_s = 0.0
+        c._headstand_upright_s = 0.0
+        c._headstand_last_exit = ''
         c._imu_source_us, c._imu_source_time = None, 0.
         c.diagnostics, c.diagnostic_time = {}, float('-inf')
         c.battery_phase, c.battery_since = 'normal', None
@@ -101,6 +118,7 @@ class WebControlTest(unittest.TestCase):
         c.left_kick_policy = policy_mock('left-kick.onnx')
         c.right_kick_policy = policy_mock('right-kick.onnx')
         c.kick_policies = {'left': c.left_kick_policy, 'right': c.right_kick_policy}
+        c.headstand_policy = policy_mock('headstand.onnx')
         c.cal_done = [False] * 15
         c.cal_expected_index = None
         c.cal_reply_event = threading.Event()

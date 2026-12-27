@@ -92,5 +92,21 @@
   window.addEventListener('duck-languagechange',render);
   window.addEventListener('focus',()=>el.bindingDialog.open?refresh():headerRegion());
   document.addEventListener('visibilitychange',()=>{if(!document.hidden)(el.bindingDialog.open?refresh:headerRegion)();});
-  headerRegion();
+  const wantsOpenBinding=()=>{
+    try{
+      const params=new URLSearchParams(location.search);
+      return params.get('binding')==='1'||location.hash==='#binding';
+    }catch{return false;}
+  };
+  if(wantsOpenBinding()){
+    try{
+      const clean=new URL(location.href);
+      clean.searchParams.delete('binding');
+      if(clean.hash==='#binding')clean.hash='';
+      history.replaceState(null,'',clean.pathname+clean.search+clean.hash);
+    }catch{}
+    openBinding();
+  }else{
+    headerRegion();
+  }
 })();

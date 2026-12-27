@@ -38,6 +38,10 @@ NON_GAMEPAD_NAMES = ('keyboard', 'mouse', 'trackpad', 'touchpad', 'stylus', 'pen
 MAC_RE = re.compile(r'^(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$')
 
 
+def _log(message):
+    print(f'[gamepad-bt] {message}', flush=True)
+
+
 def clear_bluez_cache(adapter_addr, device_addr, root=Path('/var/lib/bluetooth')):
     if not adapter_addr or not device_addr:
         return False
@@ -129,6 +133,9 @@ class Bluetooth:
         self.adapter = None
         self.adapter_address = ''
         self.paths = {}
+        self._seen_connected = {}
+        self._boot_connect_at = time.monotonic() + 5.
+        self._boot_connect_until = time.monotonic() + 45.
         self.scan_until = 0
         self.reader = InputReader()
         self.unitree = UnitreeRemote()
@@ -150,6 +157,12 @@ class Bluetooth:
                 devices.append(dict(path=remote['path'], name=remote['name'], selected=self.remote_selected))
             data = dict(remote if self.remote_selected else hid)
             data['devices'] = devices
+            address = data.pop('_bt_address', '')
+            data['auto_enable'] = bool(
+                address and data.get('connected') and len(devices) == 1
+                and self.state.get('available') and not self.state.get('busy')
+                and any(d['kind'] == 'gamepad' and d['connected'] and d['paired'] and d['trusted']
+                        and d['address'].upper() == address for d in self.state['devices']))
             return data
 
     def snapshot(self):
@@ -169,12 +182,25 @@ class Bluetooth:
                 if not p or not candidate(p):
                     continue
                 addr = str(p['Address'])
+                name = str(p.get('Name', p.get('Alias', addr)))
+                connected = (bool(remote.get('connected')) if is_unitree_remote(p) and addr == remote.get('address')
+                             else bool(p.get('Connected')) and not is_unitree_remote(p))
+                prev = self._seen_connected.get(addr)
+                if prev is None:
+                    if connected:
+                        _log(f'connected {addr} ({name})')
+                elif prev != connected:
+                    _log(f'{"connected" if connected else "disconnected"} {addr} ({name})')
+                self._seen_connected[addr] = connected
                 paths[addr] = str(path)
-                devices.append(dict(address=addr, name=str(p.get('Name', p.get('Alias', addr))),
-                    paired=bool(p.get('Paired')), connected=(bool(remote.get('connected')) if is_unitree_remote(p) and addr == remote.get('address') else bool(p.get('Connected')) and not is_unitree_remote(p)),
+                devices.append(dict(address=addr, name=name,
+                    paired=bool(p.get('Paired')), connected=connected,
                     kind='unitree_ble' if is_unitree_remote(p) else 'gamepad',
                     connect_supported=True,
                     trusted=bool(p.get('Trusted')), rssi=int(p['RSSI']) if 'RSSI' in p else None))
+            for stale in set(self._seen_connected) - set(paths):
+                if self._seen_connected.pop(stale, False):
+                    _log(f'disconnected {stale} (removed)')
             self.paths = paths
             a = adapters[0][1] if adapters else {}
             self.adapter_address = str(a.get('Address', '')).upper()
@@ -186,10 +212,36 @@ class Bluetooth:
                     self.state['error'] = remote['error']
             if self.scan_until and time.monotonic() >= self.scan_until:
                 self.stop_scan()
+            self._boot_reconnect(devices)
         except Exception as e:
             with self.lock:
                 self.state.update(available=False, error=str(e))
         return True
+
+    def _boot_reconnect(self, devices):
+        # Give controller-initiated reconnects priority. Never pair, trust,
+        # scan, or guess between several remembered controllers at startup.
+        now = time.monotonic()
+        if now >= self._boot_connect_until:
+            return
+        if any(d['connected'] for d in devices) or self.reader.snapshot().get('connected'):
+            self._boot_connect_until = 0
+            return
+        if (now < self._boot_connect_at or self.state['busy'] or self.state['discovering']
+                or not self.state['powered']):
+            return
+        pads = [d for d in devices if d['kind'] == 'gamepad' and d['paired'] and d['trusted']]
+        if len(pads) != 1:
+            return
+        self._boot_connect_at = now + 15.
+        path = self.paths[pads[0]['address']]
+        # Asynchronous BlueZ call on the GLib owner thread. An offline pad
+        # is normal and must not block the manual controls or raise a UI error.
+        try:
+            dbus.Interface(self.bus.get_object(BLUEZ, path), DEVICE).Connect(
+                reply_handler=lambda: None, error_handler=lambda error: None, timeout=8)
+        except dbus.DBusException:
+            pass
 
     def stop_scan(self):
         if self.scan_until and self.adapter:
@@ -201,7 +253,12 @@ class Bluetooth:
 
     def finish(self, error=None):
         with self.lock:
+            op = self.state.get('operation', '')
             self.state.update(busy=False, operation='', error=str(error) if error else '')
+        if error:
+            _log(f'{op or "op"} failed: {error}')
+        elif op:
+            _log(f'{op} ok')
         self.pending = None
         self.refresh()
 
@@ -232,6 +289,7 @@ class Bluetooth:
         if action == 'usb':
             self.usb.set_host(body.get('host'))
             return
+        self._boot_connect_until = 0
         if action == 'select':
             path = body.get('path')
             remote = self.unitree.snapshot()
@@ -276,6 +334,7 @@ class Bluetooth:
             if action == 'connect':
                 self.stop_scan()
                 self.state.update(busy=True, operation=action, error='')
+                _log(f'connect_ble {address.upper()}')
                 def ready(error):
                     def finish_remote():
                         if not error:
@@ -291,6 +350,7 @@ class Bluetooth:
                 self.finish()
                 return
         self.state.update(busy=True, operation=action, error='')
+        _log(f'{action} {address.upper()}')
         if action == 'disconnect':
             iface.Disconnect(reply_handler=lambda: self.finish(), error_handler=self.finish, timeout=15)
         elif action == 'forget':
@@ -305,7 +365,6 @@ class Bluetooth:
             self.pending = path
             def connected():
                 # An explicit HID connection leaves the old BLE source.
-                # Robot control still requires a separate Enable action.
                 self.remote_selected = False
                 self.finish()
             def connect():
@@ -327,12 +386,15 @@ class Handler(BaseHTTPRequestHandler):
 
     def respond(self, code, body):
         raw = json.dumps(body).encode()
-        self.send_response(code)
-        self.send_header('Content-Type', 'application/json')
-        self.send_header('Content-Length', str(len(raw)))
-        self.send_header('Cache-Control', 'no-store')
-        self.end_headers()
-        self.wfile.write(raw)
+        try:
+            self.send_response(code)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(raw)))
+            self.send_header('Cache-Control', 'no-store')
+            self.end_headers()
+            self.wfile.write(raw)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
     def do_GET(self):
         if self.path == '/status':
@@ -352,6 +414,8 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError('Expected an object.')
             self.server.manager.dispatch(self.path.lstrip('/'), body)
             self.respond(200, self.server.manager.snapshot())
+        except (BrokenPipeError, ConnectionResetError):
+            pass
         except (ValueError, TypeError) as e:
             self.respond(400, {'error': str(e)})
 

@@ -19,7 +19,7 @@ IGNORED = {'.git', '.cache', '.pytest_cache', '.build', '.venv', '__pycache__', 
 
 
 def local_only(path):
-    return (path == Path('tools/deploy_clean_roulade.py')
+    return (path.match('tools/deploy_*.py')
             or (path.parent == Path('python') and path.suffix == '.onnx'
                 and path.name.startswith(('xgoduck_roulade_', 'xgoduck_sitstand_'))))
 

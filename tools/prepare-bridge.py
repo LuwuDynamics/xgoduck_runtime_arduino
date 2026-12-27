@@ -6,7 +6,7 @@ from pathlib import Path
 LIBRARIES = Path(__file__).resolve().parents[1] / 'sketch/libraries'
 # Arduino testing.rc, including the Duck changes described in sketch/libraries/README.md.
 LIBRARY_SHA256 = {
-    'Arduino_RouterBridge': '890d2780f5761d8fc0bf52a64fbfda80f4cc1fdfeaed463c4ad65757326a03a3',
+    'Arduino_RouterBridge': '7c84e2a540574a864f44df407f1dcf4a3d5c1e4afe6f1ef85fa0ea2bdaf9fb36',
     'Arduino_RPClite': '800b8ff0ba6842010b5bcc38ccd23b5422b6475d912982458c95c24d94dcf641',
 }
 

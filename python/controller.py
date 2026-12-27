@@ -8,16 +8,19 @@ import threading
 import time
 from statistics import median
 from policy import Policy
+from robot_profile import (DEFAULT_PROFILE, PROFILE_PATH, load_robot_profile,
+                           profile_info, profile_model_dir, save_robot_profile,
+                           validate_robot_profile)
 from runtime_gains import RECOMMENDED_GAINS
 from recovery import Recovery
 from stall_recovery import StallRecovery
 from proc import SignalFilter
 from heading import HeadingHold
 from standing_imu import (CALIBRATION_PATH, SAMPLE_SECONDS, ImuCorrection, ImuMovementError,
-                          estimate as estimate_imu, load as load_imu,
-                          save as save_imu, disable as disable_imu)
-from rl_core import (DEFAULT_DEG, MOTOR_IDS, POLICY_IDS, POLICY_INDEX, IMU_BIAS_DEG, MOUTH_INDEX, MOUTH_MAX_DEG,
-                     MOUTH_MIN_DEG, ROLLER_LEG_DEFAULT_DEG)
+                          cod_needs_calibration, estimate as estimate_imu, extract_cod,
+                          load as load_imu, save as save_imu, disable as disable_imu)
+from rl_core import (ACTION_ALPHA, ACTION_ALPHA_HEAD, ACTION_SCALE, DEFAULT_DEG, MOTOR_IDS, POLICY_IDS,
+                     POLICY_INDEX, IMU_BIAS_DEG, MOUTH_INDEX, MOUTH_MAX_DEG, MOUTH_MIN_DEG, ROLLER_LEG_DEFAULT_DEG)
 from wire import *
 
 EXCLUSIVE_MODES = ('calibrate', 'servo_debug')
@@ -59,6 +62,10 @@ SITSTAND_SETTLE_HIP_ASYM_DEG = 12.0
 SITSTAND_SETTLE_ANKLE_ERR_DEG = 14.0
 SITSTAND_SETTLE_JOINT_VEL_DEG_S = 90.0
 SITSTAND_SETTLE_FRAMES = 8
+SITSTAND_TIMEOUT_HANDOFF_KNEE_DEG = 22.0
+SITSTAND_TIMEOUT_HANDOFF_PITCH_DEG = 15.0
+SITSTAND_TIMEOUT_HANDOFF_ROLL_DEG = 16.0
+SITSTAND_TIMEOUT_HANDOFF_GYRO_RAD_S = 1.2
 SITSTAND_SIT_ALPHAS = (0.34, 0.42)
 SITSTAND_SIT_SETTLE_ALPHAS = (0.68, 0.72)
 SITSTAND_SIT_CALM_START_S = 0.75
@@ -70,6 +77,21 @@ SITSTAND_STAND_BURST_S = 0.48
 SITSTAND_STAND_RAMP_S = 0.30
 SITSTAND_KNEE_INDICES = (MOTOR_IDS.index(13), MOTOR_IDS.index(23))
 KICK_S = 0.4
+HEADSTAND_ALPHA = 0.15                # 1:1 parity with Mjlab-Headstand-Flat-XgoDuck training & eval.
+HEADSTAND_ACHIEVE_GZ = 0.45           # Confirmed forward inverted headstand (g_z >= +0.45, g_x >= +0.10).
+HEADSTAND_ACHIEVE_GX = 0.10
+HEADSTAND_ACHIEVE_MAX_GY = 0.32
+HEADSTAND_ACHIEVE_CONFIRM_S = 0.20    # 10 consecutive 50 Hz frames inverted to mark headstand achieved.
+HEADSTAND_COLLAPSE_GY = 0.62          # Sideways tumble (>~38 deg roll) -> auto-exit into getup.
+HEADSTAND_COLLAPSE_BACK_GX = -0.45    # Backward collapse onto rear shell -> auto-exit into getup.
+HEADSTAND_OVERFLIP_GX = -0.20         # Over-flipped past vertical onto back -> auto-exit into getup.
+HEADSTAND_OVERFLIP_GZ = 0.15
+HEADSTAND_COLLAPSE_CONFIRM_S = 0.45   # Debounce against brief landing transients before aborting.
+HEADSTAND_LAUNCH_TIMEOUT_S = 5.0      # Failed to achieve headstand within 5.0 s -> exit (& getup if fallen).
+HEADSTAND_LOST_TIMEOUT_S = 1.8        # Fell out of headstand and failed to self-recover within 1.8 s.
+HEADSTAND_LOST_GZ = 0.25
+HEADSTAND_UPRIGHT_RETURN_GZ = -0.88   # Landed back upright on feet -> cleanly exit back to walk.
+HEADSTAND_UPRIGHT_RETURN_S = 0.50
 CONTROL_PERIOD = 1.0 / 50.0
 IMU_CALIBRATION_SETTLE_S = .5
 IMU_CALIBRATION_MAX_RETRIES = 10
@@ -90,13 +112,66 @@ SERVO_FEEDBACK_GRACE_FRAMES = 15
 SERVO_FEEDBACK_GRACE_US = 150_000
 FEEDBACK_HOLD_S = .15
 FEEDBACK_HOLD_REASON = 'STM32 feedback timed out; motion paused, holding last targets'
+MCU_DISARM_PAUSE_REASON = 'MCU released torque during the feedback pause'
 IMU_DISARM_REASON = 'sensor feedback lost; disarmed'
+IMU_RECOVERY_WINDOW_S = 3.0
+FEEDBACK_PAUSE_RECOVERY_WINDOW_S = 8.0
+IMU_RECOVERY_STABLE_S = 0.35
+IMU_RECOVERY_IMU_AGE_S = 0.05
+IMU_RECOVERY_MAX_GYRO_RAD_S = math.radians(25.0)
+IMU_RECOVERY_GRAVITY_MS2 = 9.8
+IMU_RECOVERY_ACC_TOL_MS2 = 1.5
+IMU_RECOVERY_MIN_BUS_VOLTAGE_MV = 7000
+IMU_RECOVERY_BREAKER_WINDOW_S = 60.0
+IMU_RECOVERY_BREAKER_MAX = 2
+IMU_RECOVERY_MIN_COOLDOWN_S = 10.0
+IMU_RECOVERY_BREAKER_REASON = 'repeated IMU fault; auto-recovery locked'
+SEVERE_FALL_DEG = 65.0   # Fast-confirm unambiguous hard falls (>65 deg) so walk.onnx does not thrash for 150 ms.
+SEVERE_FALL_S = 0.04     # 2 consecutive 50 Hz frames (40 ms).
+GETUP_STALL_RELIEF_ENABLED = False  # Zero-hack: never chop getup_policy push-off targets open-loop.
+GETUP_STALL_ERR_DEG = 15.0        # Legacy stall telemetry threshold (inactive when disabled).
+GETUP_STALL_VEL_DEG_S = 12.0      # Closing speed <= 12 deg/s (incl. back-driven <= 0) counts as stalled.
+GETUP_STALL_SEVERE_ERR_DEG = 35.0 # Large error threshold where slow creeping still heats the servo.
+GETUP_STALL_SEVERE_VEL_DEG_S = 25.0
+GETUP_STALL_TRIGGER_S = 0.85      # Relieve well before Feetech ~2.0-2.7 s 0x08 hardware latch.
+GETUP_STALL_RELIEF_S = 0.45       # Hold actual angle for 0.45 s to zero current & reset 0x08 timer.
+GETUP_STALL_COOL_MULT = 0.75      # Leaky thermal decay so brief back-drive twitches cannot hide stall.
+GETUP_HANDOFF_MAX_TILT_DEG = 6.5  # Require upright <= 6.5 deg before handing getup -> walk (prevents 8.6 deg wobble handoffs).
+GETUP_HANDOFF_MAX_GYRO_RAD_S = 0.45  # Require calm body pitch/roll rate (<= ~26 deg/s) at handoff.
+GETUP_HANDOFF_MAX_KNEE_DEG = 20.0    # Require straightened knees before exiting getup (never hand off crouched).
+GETUP_HANDOFF_MAX_HIP_DEG = 40.0     # Require upright hip pitch before exiting getup (same as sitstand/roulade).
+GETUP_HANDOFF_MAX_ANKLE_ERR_DEG = 16.0  # Require flat feet near HOME before handing off to walk.
+GETUP_HANDOFF_MAX_EXTRA_S = 1.5   # Hard timeout so slight bias/slope never traps getup.
+ROLLER_GETUP_HANDOFF_MAX_TILT_DEG = 5.0     # Tighter upright gate on 4 free wheels (blocks -6 deg lean while respecting +/-3 deg IMU bias).
+ROLLER_GETUP_HANDOFF_MAX_GYRO_RAD_S = 0.35  # Calm pitch/roll rate (<= ~20 deg/s) before roller_policy takes over.
+GETUP_HANDOFF_PREV_ACTION_CLIP_RAD = 0.5    # Safe in-distribution clip when seeding prev_action from getup _act_filt.
+# Final hardware mechanical-stop safety rail (MOTOR_IDS order: 10..14, 20..24, 30..34).
+# Generous (+18..25 deg past true physical plastic stops) so normal policies are 100% untouched,
+# while preventing OOD -200..-300 deg spikes from triggering 14-servo inrush voltage brownouts.
+POLICY_TARGET_LIMITS_DEG = (
+    (-35.0, 48.0),    # ID 10 left_hip_yaw   (real stop [-13, +25.8])
+    (-65.0, 65.0),    # ID 11 left_hip_roll  (real stop [-40, +40])
+    (-125.0, 115.0),  # ID 12 left_hip_pitch (real stop [-105, +95])
+    (-105.0, 105.0),  # ID 13 left_knee      (real stop [-82, +82])
+    (-115.0, 115.0),  # ID 14 left_ankle     (real stop [-95, +95])
+    (-48.0, 35.0),    # ID 20 right_hip_yaw  (real stop [-25.8, +13])
+    (-65.0, 65.0),    # ID 21 right_hip_roll (real stop [-40, +40])
+    (-115.0, 125.0),  # ID 22 right_hip_pitch(real stop [-95, +105])
+    (-105.0, 105.0),  # ID 23 right_knee     (real stop [-82, +82])
+    (-115.0, 115.0),  # ID 24 right_ankle    (real stop [-95, +95])
+    (-105.0, 105.0),  # ID 30 neck_pitch     (real stop [-85, +85])
+    (-95.0, 115.0),   # ID 31 head_pitch     (real stop [-75, +95])
+    (-105.0, 105.0),  # ID 32 head_yaw       (real stop [-85, +85])
+    (-75.0, 75.0),    # ID 33 head_roll      (real stop [-55, +55])
+    (-8.0, 40.0),     # ID 34 mouth
+)
 BRIDGE_STALL_S = 1.
 BRIDGE_RECOVERY_REASON = 'STM32 Bridge is reconnecting. 运动通信恢复中，请稍后重试。'
 ACTION_PREPARE_S = 0.2
 ACTION_PREPARE_TIMEOUT_S = 0.5
 ROLLER_YAW_LIMIT = 0.45  # rad/s, symmetric in Roller mode.
-ROLLER_VX_ACCEL_LIMIT = 0.50  # Soft-start accel slew rate (units/s); zero delay on release/brake.
+ROLLER_VX_ACCEL_LIMIT = 0.50  # Soft-start accel slew rate (units/s).
+ROLLER_VX_DECEL_LIMIT = 0.80  # Smooth release coast-down slew rate (units/s; 0.40->0 in 0.50 s); safety/reverse stays instant.
 VOICE_TWIST_KEEP = 0.75 ** (CONTROL_PERIOD / 0.05)  # Match 9527's 50 ms 0.75/0.25 smoothing at 50 Hz.
 ROLLER_HIPS = tuple(MOTOR_IDS.index(i) for i in (11, 21))
 ROLLER_CAPTURE_DEG = 8.
@@ -188,70 +263,57 @@ class RollerStopPose:
         return
 
 
+class DefaultPoseRamp:
+    """Move all joints from the first commanded sample to the active model's home."""
+
+    def __init__(self, angles, home, now):
+        self.start = tuple(angles)
+        peak = max(abs(goal - angle) for angle, goal in zip(self.start, home))
+        # 1 s up to 30 degrees, 2 s from 120 degrees, linear in between.
+        self.duration = 1.0 + min(1.0, max(0.0, (peak - 30.0) / 90.0))
+        self.elapsed = 0.0
+        self.last = now
+        self.mouth_override = False
+
+    def apply(self, target, now, enabled):
+        if self.elapsed >= self.duration:
+            return
+        dt = now - self.last
+        self.last = now
+        # Do not catch up after a feedback pause or a delayed control tick.
+        if enabled and 0.0 < dt < FEEDBACK_HOLD_S:
+            self.elapsed += min(dt, 2 * CONTROL_PERIOD)
+        if self.elapsed >= self.duration - 1e-9:
+            self.elapsed = self.duration
+            return
+        u = self.elapsed / self.duration
+        # Quintic easing has zero velocity and acceleration at both ends.
+        blend = u**3 * (10.0 + u * (6.0 * u - 15.0))
+        if target[MOUTH_INDEX] != 0.0:
+            self.mouth_override = True  # Speech and manual jaw commands take over immediately.
+        for i, angle in enumerate(self.start):
+            if i != MOUTH_INDEX or not self.mouth_override:
+                target[i] = angle + (target[i] - angle) * blend
+
+
 class Controller:
-    def __init__(self, bridge, *, imu_calibration_path=None):
+    def __init__(self, bridge, *, imu_calibration_path=None, profile_path=None, cod_client=None):
         self.bridge = bridge
+        self._cod_client = cod_client
         self.lock = threading.RLock()
         self.servo_op_lock = threading.Lock()
         self.cal_op_lock = threading.Lock()
         self.policy_lock = threading.Lock()
-        self.policy = Policy()
-        ok, message = self.policy.load()
-        if not ok:
-            raise RuntimeError(message)
-        self.model_message = message
-        self.walk_policy = self.policy
-        self.roller_policy = Policy()
-        ok, message = self.roller_policy.load('xgoduck_roller.onnx', use_model_home=True)
-        if not ok:
-            raise RuntimeError(message)
-        # One home is shared by default pose, relative joint observations and
-        # action offsets. Only leg values override the ONNX metadata.
-        for index, motor_id in enumerate(POLICY_IDS):
-            if motor_id in ROLLER_LEG_DEFAULT_DEG:
-                self.roller_policy.home_deg[index] = ROLLER_LEG_DEFAULT_DEG[motor_id]
-        self.roller_policy.action_scale = 0.6
-        self.roller_policy.set_action_alphas(leg=0.4, head=0.5)
-        self.model_message += '; ' + message
+        self._profile_switch_lock = threading.Lock()
+        self._profile_path = PROFILE_PATH if profile_path is None else profile_path
+        self.robot_profile = load_robot_profile(self._profile_path)
         self.roller_mode = False
         self._roller_pose = None
         self._roller_glide_result = None
         self._roller_stride = None
         self._roller_vx_cmd = 0.0
-        self.getup_policy = Policy()
-        ok, message = self.getup_policy.load('xgoduck_getup.onnx')
-        if not ok:
-            raise RuntimeError(message)
-        self.model_message += '; ' + message
-        self.pick_policy = Policy()
-        ok, message = self.pick_policy.load('xgoduck_pick.onnx')
-        if not ok:
-            raise RuntimeError(message)
-        self.model_message += '; ' + message
-        self.roulade_policy = Policy()
-        ok, message = self.roulade_policy.load('xgoduck_roulade.onnx')
-        if not ok:
-            raise RuntimeError(message)
-        self.model_message += '; ' + message
-        self.sitstand_policy = Policy()
-        ok, message = self.sitstand_policy.load('xgoduck_sitstand.onnx')
-        if not ok:
-            raise RuntimeError(message)
-        self.model_message += '; ' + message
-        self.right_kick_policy = Policy()
-        ok, message = self.right_kick_policy.load('xgoduck_ballkick_right.onnx')
-        if not ok:
-            raise RuntimeError(message)
-        self.model_message += '; ' + message
-        self.left_kick_policy = Policy()
-        ok, message = self.left_kick_policy.load('xgoduck_ballkick_left.onnx')
-        if not ok:
-            raise RuntimeError(message)
-        self.model_message += '; ' + message
-        self.kick_policies = {'left': self.left_kick_policy, 'right': self.right_kick_policy}
-        for model in self.kick_policies.values():
-            model.action_scale = 1.0
-            model.set_action_alphas(leg=0.2, head=0.2)
+        bundle = self._load_model_bundle(self.robot_profile)
+        self._install_model_bundle_locked(bundle)
         self.recovery = Recovery(period_s=CONTROL_PERIOD)
         self.stall = StallRecovery()
         self._last_policy_file = None
@@ -276,8 +338,18 @@ class Controller:
         self._sit_started_at = 0.0
         self._stand_started_at = 0.0
         self._stand_settle_count = 0
+        self._stand_timed_out = False
+        self._stand_timeout_count = 0
         self.kick_until = 0.0
         self.kick_side = None
+        self.headstand_active = False
+        self._headstand_started_at = 0.0
+        self._headstand_achieved = False
+        self._headstand_achieve_s = 0.0
+        self._headstand_collapse_s = 0.0
+        self._headstand_lost_s = 0.0
+        self._headstand_upright_s = 0.0
+        self._headstand_last_exit = ''
         self._roulade_alpha = None
         self._warm_index = 0
         self.action_preparation = None
@@ -285,6 +357,17 @@ class Controller:
         self._imu_path = CALIBRATION_PATH if imu_calibration_path is None else imu_calibration_path
         self._imu_record = None
         self._imu_load_failed = False
+        self._imu_cod_state = None
+        address = getattr(bridge, 'address', None)
+        self._imu_cod_supported = (
+            None if (cod_client is not None
+                     or (isinstance(address, str) and bool(address) and callable(getattr(bridge, 'call', None))))
+            else False
+        )
+        self._imu_cod_seq = 0
+        self._imu_cod_syncing = False
+        self._imu_cod_next_try = 0.0
+        self._imu_cod_lock = threading.Lock()
         self._imu_job_token = 0
         self._imu_job = dict(state='idle', active=False, progress=0., samples=0,
                              message='Not calibrated. Hold the board upright and still.')
@@ -321,6 +404,18 @@ class Controller:
         self.fault_hold = False
         self.bridge_recovery = None
         self._bridge_confirmation_seq = None
+        self._imu_recovery = None
+        self._imu_recovery_history = collections.deque(maxlen=IMU_RECOVERY_BREAKER_MAX + 2)
+        self._imu_recovery_count = 0
+        self._imu_recovery_last_at = None
+        self._imu_recovery_last_outcome = None
+        self._getup_stall_s = [0.0] * len(POLICY_INDEX)
+        self._getup_relief_until = [0.0] * len(POLICY_INDEX)
+        self._getup_relief_count = 0
+        self._getup_relief_last_at = None
+        self._getup_relief_last_id = None
+        self._getup_stall_last_t = None
+        self._getup_handoff_wait_s = 0.0
         self._command_tx_at = self._command_tx_since = None
         self._motion_needs_neutral = set()
         self.generation = 0
@@ -328,6 +423,7 @@ class Controller:
         self.web_time = 0.0
         self.input_source = 'web'
         self.arm_pending = False
+        self._hold_ramp = None
         self.seq = self.received = self.inferred = self.sent = self.bad_frames = self.gaps = 0
         self.last_error = ''
         self.stop_event = threading.Event()
@@ -412,6 +508,8 @@ class Controller:
                 self.mode = 'shadow'; self.generation += 1; self.arm_pending = False
                 self.filter.reset(); self.recovery.reset(); self.policy_needs_reset = True
                 self._imu_source_us = None
+                self._imu_cod_state = None
+                self._imu_cod_next_try = 0.0
                 self._cancel_actions_locked()
             now = time.monotonic()
             if now - self.diagnostic_time > BATTERY_SAMPLE_MAX_AGE_S:
@@ -479,6 +577,7 @@ class Controller:
                 return
             self.battery_deadline = now + BATTERY_WARNING_TIMEOUT_S
             self.battery_sit_since = None
+            self._cancel_imu_recovery_locked('fault')
             self._cancel_preparation_locked()
             # The ordinary sit entry point enforces calibration, recovery and action interlocks.
             if (self.mode in ('hold', 'policy') and self.feedback and self.feedback.enabled
@@ -491,6 +590,7 @@ class Controller:
             self._stop_pick_locked()
             self._stop_roulade_locked()
             self._stop_kick_locked()
+            self._stop_headstand_locked()
             self.twist, self.head, self.mouth = [0.]*3, [0.]*4, 0.
             self.input_source = 'web'
             self.arm_pending = False
@@ -517,6 +617,7 @@ class Controller:
                 if now - self.battery_sit_since < BATTERY_SIT_SETTLE_S or not self.battery_warning_done.is_set():
                     return
         self.battery_phase = 'locked'
+        self._cancel_imu_recovery_locked('fault')
         self.set_mode('off')
         self._disarm_now()
 
@@ -564,7 +665,12 @@ class Controller:
                     self.voltage_packet = None; self.voltage_rx_time = 0.0
                     self.mode = 'shadow'; self.generation += 1
                     self.arm_pending = False; self.filter.reset()
+                    self._cancel_imu_recovery_locked('fault')
+                    self._reset_getup_stall_locked()
+                    self._getup_handoff_wait_s = 0.0
                     self._imu_source_us = None
+                    self._imu_cod_state = None
+                    self._imu_cod_next_try = 0.0
                     self.recovery.reset(); self.policy_needs_reset = True
                     self._cancel_actions_locked()
                     self.cal_done = [False]*15
@@ -588,7 +694,7 @@ class Controller:
                 and self.recovery.phase == 'walk' and not self.pick_active
                 and not (self._roulade_on(now) and self.action_preparation is None)
                 and self.sitstand_phase == 'idle'
-                and not self.kick_until and not self._imu_job['active']
+                and not self.kick_until and not self.headstand_active and not self._imu_job['active']
             )
             if not bias_active or mcu_reset:
                 self.filter.command_acc_x_bias_ms2 = 0.0
@@ -632,6 +738,7 @@ class Controller:
                 self.servo_feedback_log.observe(fb, old, self.mode, now, self.diagnostics.get('servo_bus_voltage_mv'),
                                                self.diagnostic_time, reset=mcu_reset)
             self.feedback, self.rx_time = fb, now
+            self._maybe_sync_imu_cod_locked(now)
             self._check_roller_glide_locked(now)
             self.received += 1; self.rx_times.append(now)
 
@@ -647,7 +754,7 @@ class Controller:
         return (self.mode == 'policy'
                 and self.recovery.phase == 'walk' and not self.pick_active
                 and not self._roulade_on(now) and self.sitstand_phase == 'idle'
-                and not self.kick_until and not self.action_preparation
+                and not self.kick_until and not self.headstand_active and not self.action_preparation
                 and not self._imu_job['active'])
 
     def set_heading_hold(self, enabled):
@@ -669,14 +776,203 @@ class Controller:
         if self._imu_job['active']:
             raise ValueError('IMU calibration is in progress. Wait for it to finish or exit calibration.')
 
+    def _imu_cod_rpc(self, op, *, gains=(0, 0, 0), timeout=1.0):
+        with self._imu_cod_lock:
+            self._imu_cod_seq = (self._imu_cod_seq % 0xffff) + 1
+            seq = self._imu_cod_seq
+            payload = encode_imu_cod(op, seq=seq, gains=gains)
+            try:
+                if self._cod_client is not None:
+                    raw = self._cod_client(payload, timeout)
+                else:
+                    address = getattr(self.bridge, 'address', None)
+                    if not isinstance(address, str) or not address or not callable(getattr(self.bridge, 'call', None)):
+                        with self.lock:
+                            self._imu_cod_supported = False
+                        return None
+                    client = type(self.bridge)(address)
+                    try:
+                        if not client.connect(timeout=min(timeout, 0.5)):
+                            return None
+                        raw = client.call('duck_imu_cod', payload, timeout=timeout)
+                    finally:
+                        client.disconnect()
+            except Exception as exc:
+                text = str(exc).lower()
+                if 'not available' in text or 'unknown method' in text or 'method not found' in text:
+                    with self.lock:
+                        self._imu_cod_supported = False
+                return None
+            if raw is None:
+                return None
+            try:
+                reply = decode_imu_cod(raw)
+            except ValueError:
+                return None
+            with self.lock:
+                self._imu_cod_supported = True
+                self._imu_cod_state = reply
+            return reply
+
+    def _should_apply_saved_cod_locked(self):
+        state = self._imu_cod_state
+        if not state or state.get('cod_applied') or state.get('busy'):
+            return False
+        if not self._imu_record:
+            return False
+        saved = extract_cod(self._imu_record)
+        if not saved:
+            return False
+        needed, _ = cod_needs_calibration(self._imu_record, state)
+        if needed:
+            return False
+        if self.mode not in ('off', 'shadow', 'calibrate'):
+            return False
+        if self.feedback and self.feedback.enabled:
+            return False
+        return True
+
+    def _maybe_sync_imu_cod_locked(self, now):
+        if (self.stop_event.is_set() or self._imu_cod_supported is False
+                or self._imu_cod_syncing or self._imu_job['active']
+                or now < self._imu_cod_next_try):
+            return
+        if not (self.feedback and self.feedback.imu_ok):
+            return
+        if self._imu_cod_state is None or self._should_apply_saved_cod_locked():
+            self._imu_cod_syncing = True
+            threading.Thread(target=self._sync_imu_cod_bg, name='imu-cod-sync', daemon=True).start()
+
+    def _sync_imu_cod_bg(self):
+        try:
+            reply = self._imu_cod_rpc(IMU_COD_STATUS, timeout=1.0)
+            if reply is None:
+                with self.lock:
+                    self._imu_cod_next_try = time.monotonic() + 5.0
+                return
+            gains = None
+            with self.lock:
+                if self._should_apply_saved_cod_locked():
+                    gains = tuple(extract_cod(self._imu_record)['gains'])
+            if gains is None:
+                return
+            reply = self._imu_cod_rpc(IMU_COD_APPLY, gains=gains, timeout=1.0)
+            deadline = time.monotonic() + 2.5
+            while reply is not None and reply['busy'] and time.monotonic() < deadline:
+                if self.stop_event.wait(0.05):
+                    return
+                reply = self._imu_cod_rpc(IMU_COD_STATUS, timeout=1.0)
+            if reply and reply.get('cod_applied'):
+                print(f"[imu-cod] restored saved gyro gains {list(gains)} for usid={reply.get('usid')}",
+                      flush=True)
+            else:
+                with self.lock:
+                    self._imu_cod_next_try = time.monotonic() + 3.0
+        finally:
+            with self.lock:
+                self._imu_cod_syncing = False
+
+    def _run_imu_cod_for_calibration(self, token, generation):
+        with self.lock:
+            self._check_imu_job_locked(token, generation)
+            if self._imu_cod_supported is False:
+                return None
+            need_probe = self._imu_cod_state is None
+        if need_probe:
+            probed = self._imu_cod_rpc(IMU_COD_STATUS, timeout=1.0)
+            if probed is None:
+                with self.lock:
+                    if self._imu_cod_supported is False:
+                        return None
+                return None
+        with self.lock:
+            self._check_imu_job_locked(token, generation)
+            if self._imu_cod_supported is False:
+                return None
+            if self.feedback and self.feedback.enabled:
+                raise ValueError('Unload all joints before calibrating the IMU.')
+        for attempt in range(4):
+            with self.lock:
+                self._check_imu_job_locked(token, generation)
+                self._imu_job.update(
+                    phase='cod', progress=0.0, samples=0,
+                    message=('Calibrating gyroscope sensitivity (COD)… Keep the board still.'
+                             if attempt == 0 else
+                             f'Movement detected during COD. Retrying ({attempt}/3)…'),
+                )
+            if self.stop_event.wait(IMU_CALIBRATION_SETTLE_S):
+                raise ValueError('Calibration cancelled because the app stopped.')
+            with self.lock:
+                self._check_imu_job_locked(token, generation)
+            reply = self._imu_cod_rpc(IMU_COD_RUN, timeout=1.0)
+            if reply is None:
+                with self.lock:
+                    if self._imu_cod_supported is False:
+                        return None
+                raise ValueError('IMU gyroscope calibration (COD) failed to start. Try again.')
+            deadline = time.monotonic() + 4.5
+            while reply['busy'] and time.monotonic() < deadline:
+                if self.stop_event.wait(0.05):
+                    raise ValueError('Calibration cancelled because the app stopped.')
+                with self.lock:
+                    self._check_imu_job_locked(token, generation)
+                polled = self._imu_cod_rpc(IMU_COD_STATUS, timeout=1.0)
+                if polled is None:
+                    raise ValueError('Lost connection while running IMU gyroscope calibration (COD).')
+                reply = polled
+            if reply['busy']:
+                raise ValueError('IMU gyroscope calibration (COD) timed out. Try again.')
+            if reply['ok'] and reply['cod_status'] == 0:
+                # Wait briefly for fresh post-COD IMU frames to resume before sampling zero offset.
+                resume_deadline = time.monotonic() + 1.5
+                with self.lock:
+                    base_stamp = self._imu_source_time
+                while time.monotonic() < resume_deadline:
+                    with self.lock:
+                        self._check_imu_job_locked(token, generation)
+                        if (self.feedback and self.feedback.imu_ok
+                                and self._imu_source_time > base_stamp):
+                            break
+                    if self.stop_event.wait(0.02):
+                        raise ValueError('Calibration cancelled because the app stopped.')
+                return dict(
+                    gains=list(reply['gains']),
+                    usid=reply['usid'],
+                    status=0,
+                    cod_ms=reply['cod_ms'],
+                    rev_id=reply['rev_id'],
+                    fw_ver=reply['fw_ver'],
+                )
+            if reply['cod_status'] & 0x08:
+                if attempt < 3:
+                    continue
+                raise ValueError('Movement detected. Hold the board still and try again.')
+            raise ValueError(
+                f"IMU gyroscope calibration (COD) failed (0x{reply['cod_status']:02X}). Keep the board still and try again."
+            )
+        return None
+
     def _imu_status_locked(self):
         record = self._imu_record or {}
+        cod_saved = extract_cod(record) if record else None
+        cod_needed, cod_reason = cod_needs_calibration(record or None, self._imu_cod_state)
         status = dict(self._imu_job, calibrated=bool(record), seconds=SAMPLE_SECONDS,
                       method='offset', acc_offset_ms2=record.get('acc_offset_ms2'),
                       gyro_zero_dps=record.get('gyro_zero_dps'),
-                      calibrated_at=record.get('calibrated_at'), measurement=record.get('measurement'))
+                      calibrated_at=record.get('calibrated_at'), measurement=record.get('measurement'),
+                      cod_supported=bool(self._imu_cod_supported),
+                      cod_applied=bool(self._imu_cod_state and self._imu_cod_state.get('cod_applied')),
+                      cod_needed=cod_needed,
+                      cod_reason=cod_reason,
+                      cod_usid=self._imu_cod_state.get('usid') if self._imu_cod_state else None,
+                      cod=cod_saved)
         if status['active']:
-            status['phase'] = 'sampling' if status['samples'] else 'settling'
+            if self._imu_job.get('phase') == 'cod':
+                status['phase'] = 'cod'
+            else:
+                status['phase'] = 'sampling' if status['samples'] else 'settling'
+        else:
+            status.pop('phase', None)
         return status
 
     def _imu_calibration_feedback_locked(self):
@@ -694,7 +990,7 @@ class Controller:
             if self.mode == 'calibrate' and (any(self.cal_done) or self.cal_expected_index is not None):
                 raise ValueError('Unload all joints before calibrating the IMU.')
             if (self.action_preparation or self.pick_active or self._roulade_on(time.monotonic())
-                    or self.sitstand_phase != 'idle' or self.kick_until):
+                    or self.sitstand_phase != 'idle' or self.kick_until or self.headstand_active):
                 raise ValueError('Wait for the current action to finish before calibrating.')
             self._imu_calibration_feedback_locked()
             self.twist, self.head, self.mouth = [0.]*3, [0.]*4, 0.
@@ -747,10 +1043,17 @@ class Controller:
     def _sample_imu_calibration(self, token, generation):
         retry = 0
         try:
+            cod_info = self._run_imu_cod_for_calibration(token, generation)
+            with self.lock:
+                self._check_imu_job_locked(token, generation)
+                self._imu_job.update(phase='settling', progress=0., samples=0,
+                                     message='Hold the board still before sampling.')
             while True:
                 rows = self._collect_imu_window(token, generation)
                 try:
                     record = estimate_imu(rows)
+                    if cod_info is not None:
+                        record['cod'] = cod_info
                     break
                 except ImuMovementError as exc:
                     values = ' '.join(f'{name}={value:.4f}' for name, value in exc.metrics.items())
@@ -826,9 +1129,12 @@ class Controller:
                 raise ValueError('stand up before switching to walk')
             if mode == 'policy' and self.kick_until:
                 raise ValueError('wait for kick to finish before switching to walk')
+            if mode == 'policy' and self.headstand_active:
+                raise ValueError('exit headstand before switching to walk')
             if mode == 'off' and self.servo_feedback_log:
                 self.servo_feedback_log.request_off(self.feedback, self.mode, time.monotonic(),
                     self.diagnostics.get('servo_bus_voltage_mv'), self.diagnostic_time, self.rx_time)
+            self._cancel_imu_recovery_locked('manual')
             if mode == self.mode and mode != 'calibrate' and not self.fault_hold:
                 self._finish_roller_glide_locked('interrupted')
                 self._cancel_preparation_locked()
@@ -840,18 +1146,21 @@ class Controller:
             if mode in ('hold', 'policy'):
                 fb = self._require_feedback(0)
             self.stall.reset()
+            self._reset_getup_stall_locked()
             previous = self.mode
             self._roller_stride = None
             self._finish_roller_glide_locked('interrupted')
             self.generation += 1; self.mode = mode
             self.fault_hold = False
             self.heading.reset()
-            self.recovery.reset(); self.policy_needs_reset = True
+            self._reset_recovery_locked(enter_getup_if_fallen=(mode == 'policy'))
+            self.policy_needs_reset = True
             self._cancel_actions_locked()
             self.last_error = ''
             self.web_time = time.monotonic()
             self.twist, self.head, self.mouth = [0.0]*3, [0.0]*4, 0.0
             self.arm_pending = fb is not None and not fb.enabled
+            self._hold_ramp = None
             if previous == 'calibrate' and mode != 'calibrate':
                 self.cal_done = [False]*15
                 self.cal_expected_index = None
@@ -890,12 +1199,19 @@ class Controller:
                 raise ValueError('stand up before switching roller mode')
             if enabled != self.roller_mode and self._roulade_on(time.monotonic()):
                 raise ValueError('wait for roulade to finish before switching roller mode')
+            if enabled != self.roller_mode and self.headstand_active:
+                raise ValueError('exit headstand before switching roller mode')
             if enabled != self.roller_mode:
                 with self.policy_lock:
                     self.policy = self.roller_policy if enabled else self.walk_policy
                     self.policy.reset_action_filter()
                     self.policy.warm(1)
+                    rg = getattr(self, 'roller_getup_policy', None)
+                    active_gu = rg if (enabled and rg is not None and rg.loaded) else self.getup_policy
+                    active_gu.reset_action_filter()
+                    active_gu.warm(1)
                 self.roller_mode = enabled
+                self._hold_ramp = None  # The new model has a different default pose.
                 self.stall.clear_candidates()  # Start the new mode with fresh alarm evidence.
                 self._roller_stride = None
                 self._finish_roller_glide_locked('interrupted')
@@ -904,7 +1220,7 @@ class Controller:
                 # Drop any action computed by the previously selected walk model.
                 self.generation += 1
                 if (self.recovery.phase == 'walk' and not self.pick_active
-                        and not self._roulade_on(time.monotonic())):
+                        and not self._roulade_on(time.monotonic()) and not self.headstand_active):
                     self.policy_needs_reset = True
                 self.twist = [0.0]*3
                 self.web_time = time.monotonic()
@@ -914,8 +1230,133 @@ class Controller:
                         action_scale=self.policy.action_scale, action_alpha=self.policy.action_alpha,
                         action_alpha_head=self.policy.action_alpha_head)
 
+    def _load_model_bundle(self, profile):
+        model_dir = profile_model_dir(profile)
+        messages = []
+
+        def load_one(name, *, use_model_home=False, optional=False):
+            model = Policy()
+            ok, msg = model.load(model_dir / name, use_model_home=use_model_home)
+            if not ok:
+                if optional:
+                    return model, None
+                raise RuntimeError(msg)
+            messages.append(msg)
+            return model, msg
+
+        walk_policy, _ = load_one('xgoduck_walk.onnx')
+        roller_policy, _ = load_one('xgoduck_roller.onnx', use_model_home=True)
+        # One home is shared by default pose, relative joint observations and
+        # action offsets. Only leg values override the ONNX metadata.
+        for index, motor_id in enumerate(POLICY_IDS):
+            if motor_id in ROLLER_LEG_DEFAULT_DEG:
+                roller_policy.home_deg[index] = ROLLER_LEG_DEFAULT_DEG[motor_id]
+        roller_policy.action_scale = 0.6
+        roller_policy.set_action_alphas(leg=0.4, head=0.5)
+
+        getup_policy, _ = load_one('xgoduck_getup.onnx')
+        roller_getup_policy, msg_rg = load_one('xgoduck_roller_getup.onnx', use_model_home=True, optional=True)
+        if msg_rg is not None:
+            for index, motor_id in enumerate(POLICY_IDS):
+                if motor_id in ROLLER_LEG_DEFAULT_DEG:
+                    roller_getup_policy.home_deg[index] = ROLLER_LEG_DEFAULT_DEG[motor_id]
+            roller_getup_policy.action_scale = ACTION_SCALE
+            roller_getup_policy.set_action_alphas(leg=ACTION_ALPHA, head=ACTION_ALPHA_HEAD)
+
+        pick_policy, _ = load_one('xgoduck_pick.onnx')
+        roulade_policy, _ = load_one('xgoduck_roulade.onnx')
+        sitstand_policy, _ = load_one('xgoduck_sitstand.onnx')
+        right_kick_policy, _ = load_one('xgoduck_ballkick_right.onnx')
+        left_kick_policy, _ = load_one('xgoduck_ballkick_left.onnx')
+        kick_policies = {'left': left_kick_policy, 'right': right_kick_policy}
+        for model in kick_policies.values():
+            model.action_scale = 1.0
+            model.set_action_alphas(leg=0.2, head=0.2)
+
+        headstand_policy, msg_hs = load_one('xgoduck_headstand_flip.onnx', use_model_home=True, optional=True)
+        if msg_hs is not None:
+            headstand_policy.action_scale = 1.0
+            headstand_policy.set_action_alphas(leg=HEADSTAND_ALPHA, head=HEADSTAND_ALPHA)
+
+        return dict(
+            walk_policy=walk_policy,
+            roller_policy=roller_policy,
+            getup_policy=getup_policy,
+            roller_getup_policy=roller_getup_policy,
+            pick_policy=pick_policy,
+            roulade_policy=roulade_policy,
+            sitstand_policy=sitstand_policy,
+            right_kick_policy=right_kick_policy,
+            left_kick_policy=left_kick_policy,
+            kick_policies=kick_policies,
+            headstand_policy=headstand_policy,
+            model_message='; '.join(messages),
+        )
+
+    def _install_model_bundle_locked(self, bundle):
+        self.walk_policy = bundle['walk_policy']
+        self.roller_policy = bundle['roller_policy']
+        self.getup_policy = bundle['getup_policy']
+        self.roller_getup_policy = bundle['roller_getup_policy']
+        self.pick_policy = bundle['pick_policy']
+        self.roulade_policy = bundle['roulade_policy']
+        self.sitstand_policy = bundle['sitstand_policy']
+        self.right_kick_policy = bundle['right_kick_policy']
+        self.left_kick_policy = bundle['left_kick_policy']
+        self.kick_policies = bundle['kick_policies']
+        self.headstand_policy = bundle['headstand_policy']
+        self.model_message = bundle['model_message']
+        self.policy = self.roller_policy if self.roller_mode else self.walk_policy
+
+    def set_robot_profile(self, profile):
+        profile = validate_robot_profile(profile)
+        switch_lock = getattr(self, '_profile_switch_lock', None)
+        if switch_lock is None:
+            switch_lock = threading.Lock()
+            self._profile_switch_lock = switch_lock
+        with switch_lock:
+            with self.lock:
+                current = getattr(self, 'robot_profile', DEFAULT_PROFILE)
+                if profile == current:
+                    return dict(profile_info(profile), changed=False, disarmed=False, model=self.model_message)
+                self._check_imu_idle_locked()
+                if self.mode in EXCLUSIVE_MODES:
+                    raise ValueError('exit calibrate/servo_debug first')
+                was_armed = self.mode in ('hold', 'policy') or bool(self.feedback and self.feedback.enabled)
+            # Release torque before spending time loading the new ONNX bundle.
+            if was_armed:
+                self.set_mode('off')
+            else:
+                with self.lock:
+                    self._cancel_actions_locked()
+                    self._finish_roller_glide_locked('interrupted')
+                    self.twist, self.head, self.mouth = [0.0] * 3, [0.0] * 4, 0.0
+                    self.generation += 1
+            bundle = self._load_model_bundle(profile)
+            with self.lock:
+                self._check_imu_idle_locked()
+                if self.mode in EXCLUSIVE_MODES:
+                    raise ValueError('exit calibrate/servo_debug first')
+                if self.mode in ('hold', 'policy'):
+                    self.set_mode('off')
+                    was_armed = True
+                with self.policy_lock:
+                    self._install_model_bundle_locked(bundle)
+                    for model in self._models():
+                        model.reset_action_filter()
+                self.robot_profile = profile
+                self._last_policy_file = None
+                self.policy_needs_reset = True
+                self.generation += 1
+                self.web_time = time.monotonic()
+                save_robot_profile(profile, getattr(self, '_profile_path', PROFILE_PATH))
+                return dict(profile_info(profile), changed=True, disarmed=was_armed, model=self.model_message)
+
     def _models(self):
-        return (*self._standard_models(), self.roller_policy, *self.kick_policies.values())
+        rg = getattr(self, 'roller_getup_policy', None)
+        hs = getattr(self, 'headstand_policy', None)
+        extra = tuple(m for m in (rg, hs) if m is not None and getattr(m, 'loaded', False))
+        return (*self._standard_models(), self.roller_policy, *extra, *self.kick_policies.values())
 
     def _standard_models(self):
         return (self.walk_policy, self.getup_policy, self.pick_policy, self.roulade_policy,
@@ -970,6 +1411,7 @@ class Controller:
         self._stop_roulade_locked()
         self._stop_sitstand_locked()
         self._stop_kick_locked()
+        self._stop_headstand_locked()
 
     def _queue_action_locked(self, name, policy, now):
         if self.action_preparation:
@@ -1002,6 +1444,16 @@ class Controller:
             with self.policy_lock:
                 self._apply_alphas_locked(ROULADE_ALPHA, ROULADE_ALPHA)
             self._roulade_timing['state'] = 'pending'
+        elif name == 'headstand':
+            self.headstand_active = True
+            self._headstand_started_at = now
+            self._headstand_achieved = False
+            self._headstand_achieve_s = 0.0
+            self._headstand_collapse_s = 0.0
+            self._headstand_lost_s = 0.0
+            self._headstand_upright_s = 0.0
+            self._headstand_last_exit = ''
+            self.twist, self.head, self.mouth = [0.0]*3, [0.0]*4, 0.0
         elif name in ('sit', 'stand'):
             if name == 'sit':
                 self.mode = 'policy'
@@ -1011,6 +1463,7 @@ class Controller:
             self.sitstand_until = now+SITSTAND_STAND_S if name == 'stand' else 0.0
             self._stand_started_at = 0.0
             self._stand_settle_count = 0
+            self._stand_timed_out = False
             self.twist = [0.0]*3
             self._action_first_target = name
         else:
@@ -1102,6 +1555,21 @@ class Controller:
         self._stand_started_at = 0.0
         self._stand_settle_count = 0
 
+    def _abort_sitstand_stand_to_sit_locked(self, now):
+        # Never force-handoff an unsettled/crouched robot to walk on timeout (66-72 deg leg jump flips backward).
+        # Stay on sitstand_policy (no policy reset -> zero EMA jump), smoothly return to 'sit', and report failure.
+        if self._action_first_target == 'stand':
+            self._action_first_target = None
+        self.sitstand_phase = 'sit'
+        self.sitstand_until = 0.0
+        self._stand_started_at = 0.0
+        self._stand_settle_count = 0
+        self._sit_started_at = now
+        self._stand_timed_out = True
+        self._stand_timeout_count = getattr(self, '_stand_timeout_count', 0) + 1
+        self.twist = [0.0]*3
+        self.last_error = 'stand_timeout'
+
     def _sit_smoothing_locked(self, now):
         started = getattr(self, '_sit_started_at', 0.0)
         if self._action_first_target == 'sit' or started <= 0.0:
@@ -1156,7 +1624,9 @@ class Controller:
                     stand_settle_action_alpha=SITSTAND_STAND_SETTLE_ALPHAS[0],
                     stand_settle_action_alpha_head=SITSTAND_STAND_SETTLE_ALPHAS[1],
                     stand_action_scale=SITSTAND_STAND_ACTION_SCALE,
-                    action_scale=self.sitstand_policy.action_scale)
+                    action_scale=self.sitstand_policy.action_scale,
+                    stand_timed_out=bool(getattr(self, '_stand_timed_out', False)),
+                    stand_timeout_count=int(getattr(self, '_stand_timeout_count', 0)))
 
     def _stop_kick_locked(self):
         if self._action_first_target in ('left_kick', 'right_kick'):
@@ -1188,7 +1658,7 @@ class Controller:
                 raise ValueError('IMU feedback is stale')
             if (self.recovery.phase != 'walk' or self.pick_active
                     or self._roulade_on(now) or self.sitstand_phase != 'idle'
-                    or self.kick_until):
+                    or self.kick_until or self.headstand_active):
                 raise ValueError('kick only while walking upright with no other action')
             self._queue_action_locked(side+'_kick', self.kick_policies[side], now)
             return dict(self._kick_status_locked(now, side), preparing=True)
@@ -1202,6 +1672,8 @@ class Controller:
             now = time.monotonic()
             if self.kick_until:
                 raise ValueError('wait for kick to finish before sit/stand')
+            if self.headstand_active:
+                raise ValueError('exit headstand first')
             if self.mode in EXCLUSIVE_MODES:
                 raise ValueError('exit calibrate/servo_debug before sit/stand')
             fb = self._require_feedback(0)
@@ -1226,6 +1698,8 @@ class Controller:
             self._check_imu_idle_locked()
             if self.kick_until:
                 raise ValueError('wait for kick to finish before pick')
+            if self.headstand_active:
+                raise ValueError('exit headstand first')
             if self.sitstand_phase != 'idle':
                 raise ValueError('stand up before starting pick')
             if self.mode not in ('shadow', 'policy'):
@@ -1243,6 +1717,8 @@ class Controller:
             now = time.monotonic()
             if self.kick_until:
                 raise ValueError('wait for kick to finish before roulade')
+            if self.headstand_active:
+                raise ValueError('exit headstand first')
             if self.sitstand_phase != 'idle':
                 raise ValueError('stand up before starting roulade')
             if self.mode not in ('shadow', 'policy'):
@@ -1266,6 +1742,193 @@ class Controller:
             self._roulade_frames.clear()
             self._roulade_timing = dict(state='preparing', startup_ms=None, elapsed_s=0.0)
         return {'ok': True, 'preparing': True, 'model': self.roulade_policy.file, 'seconds': ROULADE_S}
+
+    def _stop_headstand_locked(self, reason=''):
+        if self.headstand_active:
+            self.twist, self.head, self.mouth = [0.0]*3, [0.0]*4, 0.0
+            self.policy_needs_reset = True
+            self.recovery.fall_elapsed = 0.0
+            if reason:
+                self._headstand_last_exit = reason
+        self.headstand_active = False
+        self._headstand_started_at = 0.0
+        self._headstand_achieved = False
+        self._headstand_achieve_s = 0.0
+        self._headstand_collapse_s = 0.0
+        self._headstand_lost_s = 0.0
+        self._headstand_upright_s = 0.0
+
+    @staticmethod
+    def _gravity_angles(grav):
+        if grav is None or len(grav) < 3:
+            return None
+        gx, gy, gz = float(grav[0]), float(grav[1]), float(grav[2])
+        norm = math.sqrt(gx * gx + gy * gy + gz * gz)
+        if not math.isfinite(norm) or norm < 1e-6:
+            return None
+        gx, gy, gz = gx / norm, gy / norm, gz / norm
+        angle_deg = math.degrees(math.acos(max(-1.0, min(1.0, -gz))))
+        pitch_deg = math.degrees(math.atan2(gx, -gz))
+        roll_deg = math.degrees(math.atan2(-gy, -gz))
+        return gx, gy, gz, angle_deg, pitch_deg, roll_deg
+
+    def _enter_getup_from_headstand_locked(self, angle_deg, pitch_deg, roll_deg, reason, fb, mode, now):
+        self.recovery.angle_deg = angle_deg
+        self.recovery.pitch_deg = pitch_deg
+        self.recovery.roll_deg = roll_deg
+        self.recovery.phase = 'getup'
+        self.recovery.stand_elapsed = 0.0
+        self.recovery.fall_elapsed = 0.0
+        self.recovery.transitions += 1
+        self._getup_handoff_wait_s = 0.0
+        self.policy_needs_reset = True
+        self._record_fall_blackbox_locked(f'headstand_{reason}', fb, mode, now)
+
+    def _update_headstand_guard_locked(self, now, filt, valid, fb, mode):
+        """Monitor headstand attempt; on tumble/fall/timeout exit headstand and hand off cleanly to getup."""
+        if not valid or not filt:
+            return None
+        parsed = self._gravity_angles(filt.get('grav'))
+        if parsed is None:
+            return None
+        gx, gy, gz, angle_deg, pitch_deg, roll_deg = parsed
+        elapsed = max(0.0, now - self._headstand_started_at)
+
+        in_hs = (
+            gz >= HEADSTAND_ACHIEVE_GZ
+            and gx >= HEADSTAND_ACHIEVE_GX
+            and abs(gy) <= HEADSTAND_ACHIEVE_MAX_GY
+        )
+        if in_hs:
+            self._headstand_achieve_s += CONTROL_PERIOD
+            if self._headstand_achieve_s >= HEADSTAND_ACHIEVE_CONFIRM_S - 1e-6:
+                self._headstand_achieved = True
+            self._headstand_collapse_s = 0.0
+            self._headstand_lost_s = 0.0
+            self._headstand_upright_s = 0.0
+            return None
+        if not self._headstand_achieved:
+            self._headstand_achieve_s = 0.0
+
+        hard_collapse = (
+            abs(gy) > HEADSTAND_COLLAPSE_GY
+            or gx < HEADSTAND_COLLAPSE_BACK_GX
+            or (gx < HEADSTAND_OVERFLIP_GX and gz > HEADSTAND_OVERFLIP_GZ)
+        )
+        if hard_collapse:
+            self._headstand_collapse_s += CONTROL_PERIOD
+        else:
+            self._headstand_collapse_s = 0.0
+
+        if self._headstand_achieved:
+            if gz < HEADSTAND_UPRIGHT_RETURN_GZ and abs(gy) < 0.25:
+                self._headstand_upright_s += CONTROL_PERIOD
+            else:
+                self._headstand_upright_s = 0.0
+            if gz < HEADSTAND_LOST_GZ or abs(gy) > 0.45 or gx < -0.15:
+                self._headstand_lost_s += CONTROL_PERIOD
+            else:
+                self._headstand_lost_s = 0.0
+
+        reason = None
+        if self._headstand_collapse_s >= HEADSTAND_COLLAPSE_CONFIRM_S - 1e-6:
+            reason = 'collapse'
+        elif self._headstand_achieved and self._headstand_upright_s >= HEADSTAND_UPRIGHT_RETURN_S - 1e-6:
+            reason = 'returned_upright'
+        elif self._headstand_achieved and self._headstand_lost_s >= HEADSTAND_LOST_TIMEOUT_S - 1e-6:
+            reason = 'fall_lost'
+        elif not self._headstand_achieved and elapsed >= HEADSTAND_LAUNCH_TIMEOUT_S - 1e-6:
+            reason = 'launch_timeout'
+        if reason is None:
+            return None
+
+        self._stop_headstand_locked(reason=reason)
+        self.generation += 1
+        needs_getup = (
+            reason != 'returned_upright'
+            and (
+                abs(pitch_deg) > Recovery.FALL_DEG
+                or abs(roll_deg) > Recovery.FALL_ROLL_DEG
+                or angle_deg >= SEVERE_FALL_DEG
+            )
+        )
+        if needs_getup:
+            self._enter_getup_from_headstand_locked(angle_deg, pitch_deg, roll_deg, reason, fb, mode, now)
+            if self.battery_phase == 'warning':
+                self._battery_step_locked(now)
+                return 'battery_return'
+        return reason
+
+    def _headstand_status_locked(self, now):
+        pol = getattr(self, 'headstand_policy', None)
+        loaded = bool(pol and pol.loaded)
+        return dict(
+            active=self.headstand_active,
+            loaded=loaded,
+            achieved=self._headstand_achieved if self.headstand_active else False,
+            last_exit=self._headstand_last_exit,
+            elapsed_s=max(0.0, now - self._headstand_started_at) if self.headstand_active else 0.0,
+            model=pol.file if loaded else '',
+            action_scale=pol.action_scale if loaded else 1.0,
+            action_alpha=pol.action_alpha if loaded else 0.0,
+            action_alpha_head=pol.action_alpha_head if loaded else 0.0,
+        )
+
+    def start_headstand(self):
+        with self.lock:
+            self._require_motion_available()
+            self._check_imu_idle_locked()
+            now = time.monotonic()
+            pol = getattr(self, 'headstand_policy', None)
+            if not pol or not pol.loaded:
+                raise ValueError('headstand model not loaded for this robot profile')
+            if self.roller_mode:
+                raise ValueError('exit skating mode before headstand')
+            if self.kick_until:
+                raise ValueError('wait for kick to finish before headstand')
+            if self.sitstand_phase != 'idle':
+                raise ValueError('stand up before starting headstand')
+            if self.mode not in ('shadow', 'policy'):
+                raise ValueError('headstand requires shadow/policy mode')
+            if self.recovery.phase != 'walk' or self.pick_active or self._roulade_on(now) or self.headstand_active:
+                raise ValueError('headstand only while walking upright')
+            self._require_feedback(0)
+            if not self.filtered or not self.filtered['imu_fusion_ready']:
+                raise ValueError('wait for IMU feedback before headstand')
+            self._queue_action_locked('headstand', pol, now)
+            return dict(self._headstand_status_locked(now), preparing=True)
+
+    def stop_headstand(self):
+        with self.lock:
+            now = time.monotonic()
+            if self.action_preparation and self.action_preparation['name'] == 'headstand':
+                self._cancel_preparation_locked('cancelled')
+            if self.headstand_active:
+                self._stop_headstand_locked(reason='manual_stop')
+                self.generation += 1
+                # If stopped while inverted/fallen, hand off straight to getup (zero upside-down walk frames!).
+                if self.mode in ('shadow', 'policy') and self.recovery.phase == 'walk':
+                    parsed = self._gravity_angles(self.filtered.get('grav') if self.filtered else None)
+                    if parsed is not None:
+                        _, _, _, angle_deg, pitch_deg, roll_deg = parsed
+                        if (abs(pitch_deg) > Recovery.FALL_DEG
+                                or abs(roll_deg) > Recovery.FALL_ROLL_DEG
+                                or angle_deg >= SEVERE_FALL_DEG):
+                            self._enter_getup_from_headstand_locked(
+                                angle_deg, pitch_deg, roll_deg, 'manual_stop',
+                                self.feedback, self.mode, now,
+                            )
+            self.web_time = now
+            return self._headstand_status_locked(now)
+
+    def set_headstand(self, action='toggle'):
+        if action not in ('start', 'stop', 'toggle'):
+            raise ValueError('headstand action must be start, stop or toggle')
+        with self.lock:
+            if action == 'toggle':
+                preparing_hs = bool(self.action_preparation and self.action_preparation['name'] == 'headstand')
+                action = 'stop' if (self.headstand_active or preparing_hs) else 'start'
+            return self.start_headstand() if action == 'start' else self.stop_headstand()
 
     def command(self, twist=None, head=None, mouth=None, source='web', roller_release=False):
         def values(seq, limits):
@@ -1309,11 +1972,11 @@ class Controller:
                 raise ValueError('walking vx must be between -0.2 and 0.2')
             if t is not None and self.roller_mode and abs(t[2]) > ROLLER_YAW_LIMIT:
                 raise ValueError(f'roller wz must be between {-ROLLER_YAW_LIMIT} and {ROLLER_YAW_LIMIT}')
-            if t is not None and not self.pick_active and self.sitstand_phase == 'idle' and not self.kick_until:
+            if t is not None and not self.pick_active and self.sitstand_phase == 'idle' and not self.kick_until and not self.headstand_active:
                 self._roller_command_locked(t, roller_release, source, time.monotonic())
                 self.heading.command(self._heading_motion_locked(time.monotonic()), self.twist)
-            if h is not None and not self.pick_active and not self.kick_until: self.head = h
-            if m is not None and not self.pick_active and not self.kick_until: self.mouth = m
+            if h is not None and not self.pick_active and not self.kick_until and not self.headstand_active: self.head = h
+            if m is not None and not self.pick_active and not self.kick_until and not self.headstand_active: self.mouth = m
             self.web_time = time.monotonic()
             if roller_release or self._roller_pose:
                 return {'ok': True, 'roller_gliding': bool(self._roller_pose and self._roller_pose.phase != 'holding')}
@@ -1699,6 +2362,225 @@ class Controller:
                 policy=self._last_policy_file, recovery_phase=self.recovery.phase,
                 gravity=[float(v) for v in self.filtered['grav']] if self.filtered else None, reason=reason)
 
+    def _reset_recovery_locked(self, *, enter_getup_if_fallen=False):
+        self.recovery.reset()
+        self._getup_handoff_wait_s = 0.0
+        if not enter_getup_if_fallen:
+            return
+        filt = self.filtered
+        grav = filt.get('grav') if filt else None
+        if grav is None or len(grav) < 3:
+            return
+        gx, gy, gz = float(grav[0]), float(grav[1]), float(grav[2])
+        norm = math.sqrt(gx * gx + gy * gy + gz * gz)
+        if not math.isfinite(norm) or norm < 1e-6:
+            return
+        pitch_deg = math.degrees(math.atan2(gx, -gz))
+        roll_deg = math.degrees(math.atan2(-gy, -gz))
+        if abs(pitch_deg) > Recovery.FALL_DEG or abs(roll_deg) > Recovery.FALL_ROLL_DEG:
+            self.recovery.phase = 'getup'
+            self.recovery.fall_elapsed = Recovery.FALL_SECONDS
+            self.recovery.stand_elapsed = 0.0
+            self.recovery.pitch_deg = pitch_deg
+            self.recovery.roll_deg = roll_deg
+            self.recovery.angle_deg = math.degrees(math.acos(max(-1.0, min(1.0, -gz / norm))))
+
+    def _active_getup_policy_locked(self):
+        rg = getattr(self, 'roller_getup_policy', None)
+        if self.roller_mode and rg is not None and rg.loaded:
+            return rg
+        return self.getup_policy
+
+    def _reset_getup_stall_locked(self):
+        self._getup_stall_s = [0.0] * len(POLICY_INDEX)
+        self._getup_relief_until = [0.0] * len(POLICY_INDEX)
+        self._getup_stall_last_t = None
+
+    def _apply_getup_stall_relief_locked(self, fb, filt, now, target, selected):
+        dt = (CONTROL_PERIOD if self._getup_stall_last_t is None
+              else min(0.05, max(0.0, now - self._getup_stall_last_t)))
+        self._getup_stall_last_t = now
+        vels = filt['vels_deg'] if (filt and filt.get('vels_deg') is not None) else fb.velocities
+        sync_filt = []
+        for j, motor_idx in enumerate(POLICY_INDEX):
+            act_deg = float(fb.angles[motor_idx])
+            if now < self._getup_relief_until[j]:
+                target[motor_idx] = act_deg
+                sync_filt.append((j, act_deg))
+                continue
+            if self._getup_relief_until[j] > 0.0:
+                self._getup_relief_until[j] = 0.0
+                self._getup_stall_s[j] = 0.0
+            if not (fb.mask & (1 << motor_idx)):
+                continue
+            orig_tgt = float(target[motor_idx])
+            signed_err = orig_tgt - act_deg
+            err_deg = abs(signed_err)
+            vel_deg = float(vels[motor_idx])
+            progress_vel = vel_deg if signed_err >= 0.0 else -vel_deg
+            stalled = (
+                (err_deg >= GETUP_STALL_ERR_DEG and progress_vel <= GETUP_STALL_VEL_DEG_S)
+                or (err_deg >= GETUP_STALL_SEVERE_ERR_DEG and progress_vel <= GETUP_STALL_SEVERE_VEL_DEG_S)
+            )
+            if stalled:
+                self._getup_stall_s[j] += dt
+                if self._getup_stall_s[j] >= GETUP_STALL_TRIGGER_S:
+                    self._getup_stall_s[j] = 0.0
+                    self._getup_relief_until[j] = now + GETUP_STALL_RELIEF_S
+                    self._getup_relief_count += 1
+                    self._getup_relief_last_at = now
+                    self._getup_relief_last_id = MOTOR_IDS[motor_idx]
+                    target[motor_idx] = act_deg
+                    sync_filt.append((j, act_deg))
+                    if self.servo_feedback_log:
+                        self.servo_feedback_log.record('getup_stall_relief', fb, self.mode, now,
+                            self.diagnostics.get('servo_bus_voltage_mv'), self.diagnostic_time,
+                            joint_id=MOTOR_IDS[motor_idx], err_deg=round(err_deg, 1),
+                            actual_deg=round(act_deg, 1), target_deg=round(orig_tgt, 1),
+                            count=self._getup_relief_count)
+                    print(f'[motion] getup stall relief on ID {MOTOR_IDS[motor_idx]} '
+                          f'(err={err_deg:.1f} deg, act={act_deg:.1f} deg) for {GETUP_STALL_RELIEF_S:.2f} s',
+                          flush=True)
+            else:
+                self._getup_stall_s[j] = max(0.0, self._getup_stall_s[j] - dt * GETUP_STALL_COOL_MULT)
+        if sync_filt and selected is self.getup_policy:
+            with self.policy_lock:
+                act_filt = getattr(selected, '_act_filt', None)
+                scale = getattr(selected, 'action_scale', None)
+                if (isinstance(scale, (int, float)) and scale > 0
+                        and act_filt is not None and type(act_filt).__module__ == 'numpy'):
+                    k = math.radians(1.0) / float(scale)
+                    for j, act_deg in sync_filt:
+                        act_filt[j] = (act_deg - float(selected.home_deg[j])) * k
+
+    def _cancel_imu_recovery_locked(self, outcome=None):
+        if self._imu_recovery is not None:
+            self._imu_recovery = None
+            if outcome is not None:
+                self._imu_recovery_last_outcome = outcome
+
+    def _begin_imu_recovery_locked(self, fb, now, reason, *, window_s=IMU_RECOVERY_WINDOW_S):
+        while self._imu_recovery_history and now - self._imu_recovery_history[0] > IMU_RECOVERY_BREAKER_WINDOW_S:
+            self._imu_recovery_history.popleft()
+        recent_cooldown = (self._imu_recovery_last_at is not None
+                           and now - self._imu_recovery_last_at < IMU_RECOVERY_MIN_COOLDOWN_S)
+        if recent_cooldown or len(self._imu_recovery_history) >= IMU_RECOVERY_BREAKER_MAX:
+            self._imu_recovery = None
+            self._imu_recovery_last_outcome = 'breaker'
+            self.last_error = IMU_RECOVERY_BREAKER_REASON
+            if self.servo_feedback_log and fb is not None:
+                self.servo_feedback_log.record('imu_recovery_blocked', fb, 'shadow', now,
+                    self.diagnostics.get('servo_bus_voltage_mv'), self.diagnostic_time,
+                    reason='cooldown' if recent_cooldown else 'rate_limit',
+                    recent_count=len(self._imu_recovery_history), count=self._imu_recovery_count)
+            print('[motion] Auto-recovery locked by circuit breaker; staying in shadow', flush=True)
+            return False
+        self.twist, self.head, self.mouth = [0.0]*3, [0.0]*4, 0.0
+        self.filter.command_acc_x_bias_ms2 = 0.0
+        self._reset_getup_stall_locked()
+        self._imu_recovery = dict(started=now, deadline=now + window_s,
+                                  stable_since=None, reason=reason)
+        print(f'[motion] Transient fault ({reason}); disarmed, waiting up to {window_s:.1f} s for auto-recovery',
+              flush=True)
+        return True
+
+    def _step_imu_recovery_locked(self, fb, filt, now, age):
+        rec = self._imu_recovery
+        if rec is None:
+            return False
+        if self.mode != 'shadow':
+            self._cancel_imu_recovery_locked('manual')
+            return False
+        if self.battery_phase != 'normal':
+            self._cancel_imu_recovery_locked('fault')
+            return False
+        if self.bridge_recovery:
+            if rec['reason'] in ('feedback_pause_disarm', 'imu_invalid', 'imu_timeout'):
+                bridge_deadline = rec['started'] + FEEDBACK_PAUSE_RECOVERY_WINDOW_S
+                if rec['deadline'] < bridge_deadline:
+                    rec['deadline'] = bridge_deadline
+                if now >= rec['deadline']:
+                    self._cancel_imu_recovery_locked('timeout')
+                    if self.servo_feedback_log and fb is not None:
+                        self.servo_feedback_log.record('imu_recovery_aborted', fb, 'shadow', now,
+                            self.diagnostics.get('servo_bus_voltage_mv'), self.diagnostic_time,
+                            reason='timeout')
+                    print('[motion] Bridge pause auto-recovery timed out; staying in shadow', flush=True)
+                    return False
+                rec['stable_since'] = None
+                return False
+            self._cancel_imu_recovery_locked('fault')
+            return False
+        has_servo_alarm = (bool(fb and fb.servo_errors and any(fb.servo_errors))
+                           or any(now - seen < SERVO_ALARM_DISPLAY_S
+                                  for _, seen in self._servo_alarm_seen.values()))
+        if has_servo_alarm:
+            self._cancel_imu_recovery_locked('fault')
+            if self.servo_feedback_log and fb is not None:
+                self.servo_feedback_log.record('imu_recovery_aborted', fb, 'shadow', now,
+                    self.diagnostics.get('servo_bus_voltage_mv'), self.diagnostic_time,
+                    reason='servo_alarm')
+            print('[motion] Auto-recovery aborted due to servo alarm; staying in shadow', flush=True)
+            return False
+        if now >= rec['deadline']:
+            self._cancel_imu_recovery_locked('timeout')
+            if self.servo_feedback_log and fb is not None:
+                self.servo_feedback_log.record('imu_recovery_aborted', fb, 'shadow', now,
+                    self.diagnostics.get('servo_bus_voltage_mv'), self.diagnostic_time,
+                    reason='timeout')
+            print('[motion] Auto-recovery timed out; staying in shadow', flush=True)
+            return False
+        bus_mv = self.diagnostics.get('servo_bus_voltage_mv')
+        voltage_ok = (bus_mv is None or now - self.diagnostic_time > VOLTAGE_TIMEOUT_S
+                      or bus_mv >= IMU_RECOVERY_MIN_BUS_VOLTAGE_MV)
+        ready = False
+        if (voltage_ok and fb and age < FEEDBACK_HOLD_S and fb.imu_ok and fb.mask == ALL_MASK
+                and filt and filt.get('imu_fusion_ready')):
+            imu_age = age + elapsed_us(fb.sample_us, fb.imu_us) / 1e6
+            if imu_age < IMU_RECOVERY_IMU_AGE_S:
+                gyro_rad = filt.get('gyro_rad') or (0.0, 0.0, 0.0)
+                gyro_norm = math.sqrt(gyro_rad[0]**2 + gyro_rad[1]**2 + gyro_rad[2]**2)
+                acc_corr, _ = self.filter.correct_imu(fb.acc, fb.gyro)
+                acc_norm = math.sqrt(acc_corr[0]**2 + acc_corr[1]**2 + acc_corr[2]**2)
+                if (gyro_norm <= IMU_RECOVERY_MAX_GYRO_RAD_S
+                        and abs(acc_norm - IMU_RECOVERY_GRAVITY_MS2) <= IMU_RECOVERY_ACC_TOL_MS2):
+                    ready = True
+        if not ready:
+            rec['stable_since'] = None
+            return False
+        if rec['stable_since'] is None:
+            rec['stable_since'] = now
+            return False
+        if now - rec['stable_since'] < IMU_RECOVERY_STABLE_S:
+            return False
+        wait_ms = round((now - rec['started']) * 1000, 1)
+        reason = rec['reason']
+        self._imu_recovery = None
+        self._imu_recovery_history.append(now)
+        self._imu_recovery_last_at = now
+        self._imu_recovery_count += 1
+        self._imu_recovery_last_outcome = 'recovered'
+        self.stall.reset()
+        self._roller_stride = None
+        self._finish_roller_glide_locked('interrupted')
+        self.generation += 1
+        self.mode = 'policy'
+        self.fault_hold = False
+        self.heading.reset()
+        self._reset_recovery_locked(enter_getup_if_fallen=True)
+        self.policy_needs_reset = True
+        self._cancel_actions_locked()
+        self.last_error = ''
+        self.twist, self.head, self.mouth = [0.0]*3, [0.0]*4, 0.0
+        self.arm_pending = not fb.enabled
+        if self.servo_feedback_log:
+            self.servo_feedback_log.record('imu_auto_recovered', fb, 'policy', now,
+                self.diagnostics.get('servo_bus_voltage_mv'), self.diagnostic_time,
+                reason=reason, wait_ms=wait_ms, count=self._imu_recovery_count)
+        print(f'[motion] IMU restored and still after {wait_ms:.0f} ms; auto-resuming policy '
+              f'(count={self._imu_recovery_count})', flush=True)
+        return True
+
     def _disarm_stall_locked(self, now, reason):
         self.stall.indices = self.stall.qualified
         if self.stall.started is None:
@@ -1732,6 +2614,8 @@ class Controller:
             return 'sit'
         if self.pick_active:
             return 'pick'
+        if self.headstand_active:
+            return 'sit'
         if self.roller_mode:
             return 'roller'
         return 'walk'
@@ -1901,38 +2785,53 @@ class Controller:
                     # receives another one or its own IMU/Bridge guard trips.
                     return
                 lost = None
+                imu_lost_reason = None
                 if fb.enabled and not self.bridge_recovery and self._command_stalled_locked(now, FEEDBACK_HOLD_S):
                     self._begin_bridge_recovery_locked('command', now)
                 imu_age = age + elapsed_us(fb.sample_us, fb.imu_us) / 1e6
                 imu_timed_out = imu_age > IMU_STALE_S
                 if not fb.imu_ok or imu_timed_out:
                     lost = IMU_DISARM_REASON
+                    imu_lost_reason = 'imu_timeout' if imu_timed_out else 'imu_invalid'
                     if self.servo_feedback_log:
                         # The MCU also clears imu_ok on stale samples. Keep the flag and
                         # classify by age first so a known timeout remains distinguishable.
                         self.servo_feedback_log.record('imu_feedback_disarm', fb, mode, now,
                             self.diagnostics.get('servo_bus_voltage_mv'), self.diagnostic_time,
-                            reason='imu_timeout' if imu_timed_out else 'imu_invalid',
+                            reason=imu_lost_reason,
                             imu_ok=fb.imu_ok, imu_age_ms=round(imu_age * 1000, 2),
                             feedback_age_ms=round(age * 1000, 2),
                             feedback_interval_ms=round(self.rx_intervals[-1], 2) if self.rx_intervals else None,
                             mcu_period_ms=fb.period_us / 1000)
                 elif self.fault_hold:
                     if not fb.enabled:
-                        lost = 'MCU released torque during the feedback pause'
+                        lost = MCU_DISARM_PAUSE_REASON
                     elif not self.bridge_recovery:
                         if mode == 'policy' and not (filt and filt['imu_fusion_ready']):
                             return
+                        if mode == 'hold' and self._hold_ramp is not None:
+                            # The last few host targets may never have reached the MCU.
+                            self._hold_ramp = DefaultPoseRamp(fb.targets, self.policy.default_deg, now)
                         self.fault_hold = False
                         if self.last_error in (FEEDBACK_HOLD_REASON, BRIDGE_RECOVERY_REASON):
                             self.last_error = ''
                         print(f'[motion] STM32 feedback restored; resuming {mode}', flush=True)
                 if lost:
+                    previous_mode = mode
                     self.mode = mode = 'shadow'; self.generation += 1
                     self.arm_pending = False; self.last_error = lost
                     generation = self.generation
                     self.recovery.reset(); self.policy_needs_reset = True
                     self._cancel_actions_locked()
+                    if previous_mode == 'policy' and self.battery_phase == 'normal':
+                        if lost == IMU_DISARM_REASON:
+                            window_s = (FEEDBACK_PAUSE_RECOVERY_WINDOW_S
+                                        if self.bridge_recovery else IMU_RECOVERY_WINDOW_S)
+                            self._begin_imu_recovery_locked(fb, now, imu_lost_reason, window_s=window_s)
+                        elif lost == MCU_DISARM_PAUSE_REASON:
+                            self._begin_imu_recovery_locked(
+                                fb, now, 'feedback_pause_disarm',
+                                window_s=FEEDBACK_PAUSE_RECOVERY_WINDOW_S)
                 elif time.monotonic()-self.web_time > MANUAL_INPUT_TIMEOUT_S:
                     # Browser inactivity stops travel without releasing torque.
                     self.twist = [0.0]*3
@@ -1952,6 +2851,8 @@ class Controller:
                     self._disarm_now()
             if mode not in ('hold', 'policy'):
                 self.fault_hold = False
+            if self._imu_recovery is not None and self._step_imu_recovery_locked(fb, filt, now, age):
+                mode, generation = self.mode, self.generation
             if self.bridge_recovery and fb and age < FEEDBACK_HOLD_S:
                 if not self._confirm_bridge_recovery_locked(fb, mode) or self.fault_hold:
                     return
@@ -1973,6 +2874,7 @@ class Controller:
                     gyro_s = filt.get('gyro_rad')
                     angles_s = filt.get('angles_deg')
                     vels_s = filt.get('vels_deg')
+                    standing_enough = False
                     if (elapsed_s >= SITSTAND_STAND_MIN_S - 1e-6
                             and grav_s is not None and len(grav_s) >= 3
                             and gyro_s is not None and len(gyro_s) >= 2):
@@ -2000,16 +2902,31 @@ class Controller:
                                         and abs(gyro_s[1]) <= SITSTAND_SETTLE_GYRO_RAD_S
                                         and abs(gyro_s[0]) <= SITSTAND_SETTLE_ROLL_GYRO_RAD_S
                                         and legs_ok and leg_vels_ok)
+                        knees_upright = (angles_s is not None and len(angles_s) > max(lkn_i, rkn_i)
+                                         and abs(angles_s[lkn_i]) <= SITSTAND_TIMEOUT_HANDOFF_KNEE_DEG
+                                         and abs(angles_s[rkn_i]) <= SITSTAND_TIMEOUT_HANDOFF_KNEE_DEG)
+                        standing_enough = (grav_s[2] < -0.94
+                                           and abs(pitch_s) <= SITSTAND_TIMEOUT_HANDOFF_PITCH_DEG
+                                           and abs(roll_s) <= SITSTAND_TIMEOUT_HANDOFF_ROLL_DEG
+                                           and abs(gyro_s[1]) <= SITSTAND_TIMEOUT_HANDOFF_GYRO_RAD_S
+                                           and abs(gyro_s[0]) <= SITSTAND_TIMEOUT_HANDOFF_GYRO_RAD_S
+                                           and knees_upright)
                         settle_cnt = settle_cnt + 1 if upright_calm else 0
                     else:
                         settle_cnt = 0
                     self._stand_settle_count = settle_cnt
                     hard_timeout = elapsed_s >= SITSTAND_STAND_S + SITSTAND_STAND_MAX_EXTRA_S - 1e-6
-                    if settle_cnt >= SITSTAND_SETTLE_FRAMES or hard_timeout:
+                    if settle_cnt >= SITSTAND_SETTLE_FRAMES or (hard_timeout and standing_enough):
                         sitstand_handoff = True
+                        self._stand_timed_out = False
                         self._stop_sitstand_locked()
+                    elif hard_timeout:
+                        self._abort_sitstand_stand_to_sit_locked(now)
                 elif self.sitstand_until > 0.0 and now >= self.sitstand_until:
-                    self._stop_sitstand_locked()
+                    if mode in ('shadow', 'policy') and self.recovery.phase == 'walk':
+                        self._abort_sitstand_stand_to_sit_locked(now)
+                    else:
+                        self._stop_sitstand_locked()
             if self.kick_until and now >= self.kick_until:
                 self._stop_kick_locked()
             if self._roulade_started_at is not None and not self.roulade_pending and self.action_preparation is None:
@@ -2085,9 +3002,56 @@ class Controller:
                     self.roulade_until = min(max_until, max(self.roulade_until, now + CONTROL_PERIOD * 3.0))
             self._expire_roulade_locked(now)
             rolling = self._roulade_on(now) and self.action_preparation is None
-            if mode in ('shadow', 'policy') and not rolling:
+            headstanding = self.headstand_active and self.action_preparation is None
+            getup_handoff = False
+            if mode in ('shadow', 'policy') and not rolling and not headstanding:
                 changed = self.recovery.update(filt['grav'] if filt else [0,0,0],
                                                now, valid)
+                if (not changed and self.recovery.phase == 'walk'
+                        and self.recovery.angle_deg is not None
+                        and self.recovery.angle_deg >= SEVERE_FALL_DEG
+                        and self.recovery.fall_elapsed >= SEVERE_FALL_S - 1e-6):
+                    self.recovery.phase = 'getup'
+                    self.recovery.stand_elapsed = 0.0
+                    self.recovery.transitions += 1
+                    changed = True
+                if changed and self.recovery.phase == 'walk':
+                    gyro_g = filt.get('gyro_rad') if filt else None
+                    gyro_xy = (math.hypot(float(gyro_g[0]), float(gyro_g[1]))
+                               if gyro_g is not None and len(gyro_g) >= 2 else 0.0)
+                    ang_g = self.recovery.angle_deg
+                    angles_g = filt.get('angles_deg') if filt else None
+                    lkn_i, rkn_i = SITSTAND_KNEE_INDICES
+                    lhp_i, rhp_i = ROULADE_HIP_PITCH_INDICES
+                    lak_i, rak_i = ROULADE_ANKLE_INDICES
+                    handoff_default = self.policy.default_deg
+                    legs_ok = (angles_g is None or len(angles_g) <= max(rkn_i, rhp_i, rak_i)
+                               or (abs(angles_g[lkn_i]) <= GETUP_HANDOFF_MAX_KNEE_DEG
+                                   and abs(angles_g[rkn_i]) <= GETUP_HANDOFF_MAX_KNEE_DEG
+                                   and abs(angles_g[lhp_i]) <= GETUP_HANDOFF_MAX_HIP_DEG
+                                   and abs(angles_g[rhp_i]) <= GETUP_HANDOFF_MAX_HIP_DEG
+                                   and abs(angles_g[lak_i] - handoff_default[lak_i]) <= GETUP_HANDOFF_MAX_ANKLE_ERR_DEG
+                                   and abs(angles_g[rak_i] - handoff_default[rak_i]) <= GETUP_HANDOFF_MAX_ANKLE_ERR_DEG))
+                    max_tilt_deg = (ROLLER_GETUP_HANDOFF_MAX_TILT_DEG
+                                    if self.roller_mode else GETUP_HANDOFF_MAX_TILT_DEG)
+                    max_gyro_rad_s = (ROLLER_GETUP_HANDOFF_MAX_GYRO_RAD_S
+                                      if self.roller_mode else GETUP_HANDOFF_MAX_GYRO_RAD_S)
+                    calm_handoff = (ang_g is not None and ang_g <= max_tilt_deg
+                                    and gyro_xy <= max_gyro_rad_s
+                                    and legs_ok)
+                    if not calm_handoff and self._getup_handoff_wait_s < GETUP_HANDOFF_MAX_EXTRA_S - 1e-6:
+                        self.recovery.phase = 'getup'
+                        self.recovery.stand_elapsed = Recovery.STAND_SECONDS
+                        self.recovery.transitions = max(0, self.recovery.transitions - 1)
+                        self._getup_handoff_wait_s += CONTROL_PERIOD
+                        changed = False
+                    else:
+                        self._getup_handoff_wait_s = 0.0
+                        getup_handoff = True
+                elif self.recovery.phase == 'getup' and self.recovery.stand_elapsed < Recovery.STAND_SECONDS - 1e-6:
+                    self._getup_handoff_wait_s = 0.0
+                elif self.recovery.phase != 'getup':
+                    self._getup_handoff_wait_s = 0.0
                 self.policy_needs_reset |= changed
                 if changed and self.recovery.phase != 'walk':
                     self._record_fall_blackbox_locked('fall_detected', fb, mode, now)
@@ -2097,6 +3061,12 @@ class Controller:
                         return
                 elif changed and self.recovery.phase == 'walk':
                     self._record_fall_blackbox_locked('fall_recovered', fb, mode, now)
+            elif mode in ('shadow', 'policy') and headstanding:
+                hs_exit = self._update_headstand_guard_locked(now, filt, valid, fb, mode)
+                if hs_exit == 'battery_return':
+                    return
+                if hs_exit is not None:
+                    headstanding = False
             phase = self.recovery.phase
             if phase == 'walk':
                 self._advance_preparation_locked(now, valid)
@@ -2110,15 +3080,23 @@ class Controller:
             if rolling and phase != 'walk':
                 self._stop_roulade_locked()
                 rolling = False
-            picking = self.pick_active and phase == 'walk' and not rolling
+            headstanding = self.headstand_active and self.action_preparation is None
+            if headstanding and phase != 'walk':
+                self._stop_headstand_locked()
+                headstanding = False
+            picking = self.pick_active and phase == 'walk' and not rolling and not headstanding
             sitting = self.sitstand_phase != 'idle' and phase == 'walk'
             kicking = bool(self.kick_until) and phase == 'walk'
+            active_getup = self._active_getup_policy_locked()
             if kicking:
                 twist, head, mouth = [0.0]*3, [0.0]*4, 0.0
                 selected = self.kick_policies[self.kick_side]
             elif sitting:
                 twist = [1.0 if self.sitstand_phase == 'sit' else 0.0, 0.0, 0.0]
                 selected = self.sitstand_policy
+            elif headstanding:
+                twist, head, mouth = [0.0]*3, [0.0]*4, 0.0
+                selected = self.headstand_policy
             elif rolling:
                 roul_stand = getattr(self, '_roulade_stand_at', None)
                 twist = [1.0 if roul_stand is not None else 0.0, 0.0, 0.0]
@@ -2133,7 +3111,7 @@ class Controller:
                 self.mouth = mouth
                 selected = self.pick_policy
             else:
-                selected = self.policy if phase == 'walk' else self.getup_policy
+                selected = self.policy if phase == 'walk' else active_getup
                 if drive_source == 'voice' and mode == 'policy' and phase == 'walk':
                     prev_voice = [0.0, 0.0, 0.0] if self.policy_needs_reset else list(getattr(self, '_voice_twist_cmd', (0.0, 0.0, 0.0)))
                     smoothed = []
@@ -2149,18 +3127,26 @@ class Controller:
                 if selected is self.roller_policy:
                     head = [0.0]*4
                     target_vx = twist[0]
-                    if mode != 'policy' or target_vx == 0.0:
+                    if mode != 'policy':
                         self._roller_vx_cmd = 0.0
                     else:
                         prev_vx = 0.0 if self.policy_needs_reset else getattr(self, '_roller_vx_cmd', 0.0)
                         if prev_vx * target_vx < 0.0:
                             prev_vx = 0.0
-                        if abs(target_vx) <= abs(prev_vx):
-                            self._roller_vx_cmd = target_vx
-                        else:
+                        if abs(target_vx) < abs(prev_vx):
+                            if (target_vx == 0.0
+                                    and self._roller_glide_result in ('obstacle', 'protection', 'interrupted', 'input_timeout')):
+                                self._roller_vx_cmd = 0.0
+                            else:
+                                max_decel = ROLLER_VX_DECEL_LIMIT * CONTROL_PERIOD
+                                self._roller_vx_cmd = (max(target_vx, prev_vx - max_decel) if prev_vx > target_vx
+                                                       else min(target_vx, prev_vx + max_decel))
+                        elif abs(target_vx) > abs(prev_vx):
                             max_step = ROLLER_VX_ACCEL_LIMIT * CONTROL_PERIOD
                             self._roller_vx_cmd = (min(target_vx, prev_vx + max_step) if target_vx > prev_vx
                                                    else max(target_vx, prev_vx - max_step))
+                        else:
+                            self._roller_vx_cmd = target_vx
                     twist[0] = self._roller_vx_cmd
                 else:
                     self._roller_vx_cmd = 0.0
@@ -2209,6 +3195,7 @@ class Controller:
                     self._disarm_now()  # Keep the MCU-side exclusive-mode watchdog alive.
             return
         target = self.policy.default_deg
+        raw_action = None
         if inferring:
             if phase == 'getup':
                 twist, head = [0.0]*3, [0.0]*4
@@ -2219,6 +3206,7 @@ class Controller:
                     selected.reset_action_filter()
                     sel_filt = getattr(selected, '_act_filt', None)
                     ss_filt = getattr(self.sitstand_policy, '_act_filt', None)
+                    gu_filt = getattr(active_getup, '_act_filt', None)
                     if (sitstand_handoff and selected is self.policy
                             and isinstance(getattr(selected, 'action_scale', None), (int, float))
                             and selected.action_scale > 0
@@ -2227,6 +3215,18 @@ class Controller:
                         last_deg = (self.sitstand_policy.home_deg
                                     + math.degrees(1.0) * (self.sitstand_policy.action_scale * ss_filt))
                         sel_filt[:] = (last_deg - selected.home_deg) * (math.radians(1.0) / selected.action_scale)
+                    elif (getup_handoff and selected is self.policy
+                            and isinstance(getattr(selected, 'action_scale', None), (int, float))
+                            and selected.action_scale > 0
+                            and type(sel_filt).__module__ == 'numpy'
+                            and type(gu_filt).__module__ == 'numpy'):
+                        last_deg = (active_getup.home_deg
+                                    + math.degrees(1.0) * (active_getup.action_scale * gu_filt))
+                        sel_filt[:] = (last_deg - selected.home_deg) * (math.radians(1.0) / selected.action_scale)
+                        sel_prev = getattr(selected, 'prev_action', None)
+                        if type(sel_prev).__module__ == 'numpy' and sel_prev.shape == sel_filt.shape:
+                            sel_prev[:] = sel_filt.clip(-GETUP_HANDOFF_PREV_ACTION_CLIP_RAD,
+                                                        GETUP_HANDOFF_PREV_ACTION_CLIP_RAD)
                     elif (sit_seed_deg is not None and selected is self.sitstand_policy
                             and isinstance(getattr(selected, 'action_scale', None), (int, float))
                             and selected.action_scale > 0
@@ -2243,6 +3243,9 @@ class Controller:
                 else:
                     action = selected.infer(*observations)
                     target = selected.action_to_deg(action)
+                raw_prev = getattr(selected, 'prev_action', None)
+                if raw_prev is not None and hasattr(raw_prev, 'copy'):
+                    raw_action = raw_prev.copy()
             finish = time.monotonic()
             with self.lock:
                 self.inferred += 1; self.infer_times.append(finish)
@@ -2258,19 +3261,38 @@ class Controller:
             if rolling and self._expire_roulade_locked(time.monotonic()):
                 return  # An inference finishing late must not submit an expired action.
             command_mode = {'shadow':DISARM,'off':DISARM,'hold':HOLD,'policy':POLICY}[mode]
+            if mode == 'hold' and self._hold_ramp is None:
+                # Seed at ARM (or the first HOLD if already enabled), not at click time.
+                self._hold_ramp = DefaultPoseRamp(fb.angles, target, now)
             if self.arm_pending:
                 command_mode = ARM
                 # Initial enable always uses measured angles.
                 target = list(fb.angles)
                 self.arm_pending = False
-                if inferring and (rolling or picking or sitting or kicking):
+                if inferring and (rolling or picking or sitting or kicking or headstanding):
                     self.policy_needs_reset = True
             else:
                 target = list(target)
+                if inferring and selected is not self.roulade_policy:
+                    for idx, (lo_deg, hi_deg) in enumerate(POLICY_TARGET_LIMITS_DEG):
+                        if idx == MOUTH_INDEX:
+                            continue
+                        val = float(target[idx])
+                        if val < lo_deg:
+                            target[idx] = lo_deg
+                        elif val > hi_deg:
+                            target[idx] = hi_deg
                 if self._roller_pose and selected is self.roller_policy:
                     self._roller_pose.apply(target, time.monotonic())
                 target[MOUTH_INDEX] = mouth
+                if mode == 'hold':
+                    self._hold_ramp.apply(target, now, fb.enabled)
             if fb is None: return
+            if (GETUP_STALL_RELIEF_ENABLED and inferring and command_mode == POLICY
+                    and phase == 'getup' and fb.enabled and selected is active_getup):
+                self._apply_getup_stall_relief_locked(fb, filt, time.monotonic(), target, selected)
+            elif phase != 'getup' or mode != 'policy' or not GETUP_STALL_RELIEF_ENABLED:
+                self._reset_getup_stall_locked()
             self.last_action = list(target)
             if inferring and command_mode == POLICY:
                 self._last_policy_file = selected.file
@@ -2279,14 +3301,23 @@ class Controller:
             if recorder is not None:
                 now_rec = time.monotonic()
                 vpkt = self.voltage_packet
+                walking = bool(inferring and mode == 'policy' and phase == 'walk'
+                               and selected in (self.policy, self.roller_policy)
+                               and any(abs(float(v)) > 0.01 for v in drive_twist))
                 recorder.sample(now_rec, rolling=rolling, pending=self.roulade_pending, mode=mode,
                     phase=phase, policy_file=getattr(selected, 'file', None), fb=fb, filt=filt,
-                    action=action if inferring else None, target=target,
+                    action=action if inferring else None,
+                    raw_action=raw_action if inferring else None,
+                    target=target,
                     voltage_mv=self.diagnostics.get('servo_bus_voltage_mv'),
                     voltage_age_s=now_rec - self.diagnostic_time,
                     servo_volts=vpkt['volts'] if vpkt else None,
                     timing_state=self._roulade_timing.get('state'),
-                    sitstand_phase=self.sitstand_phase)
+                    sitstand_phase=self.sitstand_phase,
+                    walking=walking,
+                    twist=twist if inferring else None,
+                    drive_twist=drive_twist,
+                    head_cmd=head if inferring else None)
             if (inferring and command_mode == POLICY and selected is self.roller_policy
                     and self._roller_pose is None):
                 self._roller_stride = (drive_source, time.monotonic(), drive_twist)
@@ -2352,6 +3383,7 @@ class Controller:
             except Exception as exc:
                 with self.lock:
                     self.last_error = str(exc); self.mode = 'off'; self.generation += 1; self.arm_pending = False
+                    self._cancel_imu_recovery_locked('fault')
                     self._cancel_actions_locked()
             deadline += CONTROL_PERIOD
             now = time.monotonic()
@@ -2513,7 +3545,11 @@ class Controller:
                 result['sitting_calibration'] = dict(retry=self.sitting_calibration_retry,
                                                      max_retries=SITTING_CALIBRATION_RETRIES)
             result['heading_hold'] = self.heading.status()
+            result['robot_profile'] = profile_info(getattr(self, 'robot_profile', DEFAULT_PROFILE))
             result['roller'] = dict(enabled=self.roller_mode, model=self.roller_policy.file,
+                                    getup_model=(self.roller_getup_policy.file
+                                                 if getattr(self, 'roller_getup_policy', None) and self.roller_getup_policy.loaded
+                                                 else self.getup_policy.file),
                                     stop_pose_active=bool(self._roller_pose and self._roller_pose.phase != 'holding'),
                                     stop_phase=self._roller_pose.phase if self._roller_pose else 'idle',
                                     glide_result=self._roller_glide_result,
@@ -2546,6 +3582,23 @@ class Controller:
             result['last_fall'] = getattr(self, '_last_fall_event', None)
             result['stall_recovery'] = dict(phase=self.stall.phase,
                 servo_ids=[MOTOR_IDS[i] for i in self.stall.indices])
+            rec_imu = self._imu_recovery
+            result['imu_recovery'] = dict(
+                active=bool(rec_imu),
+                remaining_s=max(0.0, rec_imu['deadline'] - now) if rec_imu else 0.0,
+                stable_s=max(0.0, now - rec_imu['stable_since']) if (rec_imu and rec_imu['stable_since'] is not None) else 0.0,
+                count=self._imu_recovery_count,
+                recent_count=sum(1 for t in self._imu_recovery_history if now - t <= IMU_RECOVERY_BREAKER_WINDOW_S),
+                max_recent=IMU_RECOVERY_BREAKER_MAX,
+                last_outcome=self._imu_recovery_last_outcome,
+            )
+            result['getup_stall_relief'] = dict(
+                enabled=bool(GETUP_STALL_RELIEF_ENABLED),
+                active_ids=[MOTOR_IDS[POLICY_INDEX[j]] for j in range(len(POLICY_INDEX))
+                            if now < self._getup_relief_until[j]],
+                count=self._getup_relief_count,
+                last_id=self._getup_relief_last_id,
+            )
             result['recovery']['active'] = self.mode in ('shadow','policy')
             result['pick'] = dict(active=self.pick_active, phi=self.pick_phi,
                                  period_s=PICK_PERIOD_S, mouth_close_phi=PICK_MOUTH_CLOSE_PHI,
@@ -2555,6 +3608,7 @@ class Controller:
                                     seconds=ROULADE_S, model=self.roulade_policy.file,
                                     timing=self._roulade_timing_locked(now))
             result['sitstand'] = self._sitstand_status_locked(now)
+            result['headstand'] = self._headstand_status_locked(now)
             result['right_kick'] = self._kick_status_locked(now, 'right')
             result['left_kick'] = self._kick_status_locked(now, 'left')
             if self.mode in ('shadow','policy'):
@@ -2562,6 +3616,8 @@ class Controller:
                     result['active_model'] = self.kick_policies[self.kick_side].file
                 elif self.sitstand_phase != 'idle' and self.recovery.phase == 'walk':
                     result['active_model'] = self.sitstand_policy.file
+                elif self.headstand_active and not pending and self.recovery.phase == 'walk':
+                    result['active_model'] = self.headstand_policy.file
                 elif remain > 0 and not pending and self.recovery.phase == 'walk':
                     result['active_model'] = self.roulade_policy.file
                 elif self.pick_active and self.recovery.phase == 'walk':
@@ -2569,7 +3625,7 @@ class Controller:
                 elif self.recovery.phase == 'walk':
                     result['active_model'] = self.policy.file
                 else:
-                    result['active_model'] = self.getup_policy.file
+                    result['active_model'] = self._active_getup_policy_locked().file
             else:
                 result['active_model'] = None
             if fb:

@@ -3,9 +3,10 @@
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="theme-color" content="#080f14"><meta name="mobile-web-app-capable" content="yes">
-<title>小鸭驾驶舱</title><link rel="icon" type="image/png" href="/xgo-favicon.png"><link rel="manifest" href="mobile.webmanifest?v=cockpit-portrait"><link rel="stylesheet" href="mobile.css?v=pad-toggle">
+<title>小鸭驾驶舱</title><link rel="icon" type="image/png" href="/xgo-favicon.png"><link rel="manifest" href="mobile.webmanifest?v=cockpit-portrait"><link rel="stylesheet" href="mobile.css?v=imu-cod1">
 <link rel="stylesheet" href="mobile-tof.css?v=tof-avoidance">
 <link rel="stylesheet" href="mobile-binding.css?v=20261102-startup1">
+<link rel="stylesheet" href="robot-profile.css?v=bd-profile3">
 <link rel="stylesheet" href="/app-version.css"><script src="/app-version.js" defer></script>
 <link rel="stylesheet" href="remote-control-notice.css">
 </head>
@@ -16,11 +17,12 @@
   <div class="reticle" aria-hidden="true" hidden><i></i><i></i><i></i><i></i></div>
   <header class="hud top">
     <a class="brand" href="/index.html" data-desktop-link aria-label="打开控制调试中心" data-i18n-aria-label="desktopControl">
-      <span class="duck-mark">D<span>↗</span></span>
-      <span><span class="brand-name">DUCK</span><small><span class="brand-caption" data-i18n="cockpit">驾驶舱</span><span class="app-version" data-app-version hidden></span></small></span>
+      <span class="duck-mark"><b id="brandMarkLetter">D</b><span>↗</span></span>
+      <span><span id="brandName" class="brand-name">XGO-Duck</span><small><span class="brand-caption" data-i18n="cockpit">驾驶舱</span><span class="app-version" data-app-version hidden></span></small></span>
     </a>
     <div class="status-row">
       <span id="link" class="chip"><i></i>正在连接</span><span id="videoStats" class="chip optional">摄像头已关闭</span><button id="padLink" class="chip" data-i18n-aria-label="configureGamepad">手柄未连接</button><button id="padControl" class="chip pad-toggle" type="button" role="switch" aria-checked="false" hidden>启用遥控</button>
+      <button id="openProfile" class="chip profile-entry" type="button" aria-haspopup="dialog" aria-controls="robot-profile-dialog" data-profile="duck"><span data-i18n="robotAppearance">外观</span><span id="profileChipValue" class="profile-chip-value">XGO-Duck</span></button>
       <button id="openBinding" class="chip binding-entry" type="button" aria-haspopup="dialog" aria-controls="bindingDialog"><span data-i18n="bindAi">AI 语音交互绑定</span><span id="bindingRegionChip" class="binding-region-chip" aria-hidden="true">—</span></button>
       <span id="batteryVoltage" class="chip" title="舵机供电总线电压"><span id="batteryLabel">电压 </span><span id="batteryValue">—</span></span>
       <a id="controlPageLink" class="chip" href="/index.html" data-desktop-link data-i18n="controlPage">控制调试中心</a>
@@ -44,12 +46,18 @@
         </div>
         <div class="control-group view-tools" role="group" aria-label="画面与 USB 工具" data-i18n-aria-label="viewControls">
           <button id="fit" type="button" aria-pressed="false" data-i18n="fillView">填满画面</button>
+          <button id="flipCamera" type="button" role="switch" aria-checked="false" data-i18n="flipCameraOff" disabled>翻转画面</button>
           <button id="snapshot" data-i18n="savePhoto" disabled>保存照片</button>
           <button id="usbHostQuick" type="button" role="switch" aria-label="USB Host" aria-checked="false" disabled>USB Host</button>
         </div>
       </div>
       <button id="clean" type="button" aria-haspopup="dialog" aria-controls="displayDialog" data-i18n="hideControls">隐藏控件</button>
       <button id="openDepth" class="compact-only tof-shortcut" type="button" aria-haspopup="dialog" aria-controls="depthDialog" data-i18n-aria-label="tofTitle"><span>ToF</span><strong id="tofCompact">—</strong></button>
+    </div>
+    <div id="imuCodBanner" class="cod-banner" role="status" hidden>
+      <span id="imuCodBannerText"></span>
+      <a id="imuCodBannerLink" href="/calibrate.html#imu-panel" data-desktop-link="/calibrate.html#imu-panel" data-i18n="imuCodGo">去标定</a>
+      <button id="imuCodBannerClose" type="button" class="cod-banner-close" aria-label="关闭" data-i18n-aria-label="close">×</button>
     </div>
   </header>
   <div id="welcome" class="welcome">
@@ -155,7 +163,7 @@
         <div class="intercom-actions">
           <button id="speakerTest" class="talk-button speaker-test" type="button" aria-pressed="false" disabled><span class="button-icon" aria-hidden="true">♪</span><b id="speakerLabel">测试扬声器</b></button>
           <button id="speakerVolume" class="talk-button secondary" type="button" aria-haspopup="dialog" aria-controls="config" disabled><b data-i18n="volume">音量</b><span id="speakerVolumeValue">—</span></button>
-          <button id="listen" class="talk-button secondary" type="button" aria-pressed="false" disabled><span class="button-icon" aria-hidden="true">↓</span><b id="listenLabel">实时监听</b></button>
+          <button id="listen" class="talk-button secondary" type="button" aria-pressed="false" disabled><span class="button-icon" aria-hidden="true">↓</span><b id="listenLabel">mic 回传测试</b></button>
         </div>
         <div class="voice-line"><span id="voiceState" role="status"></span></div>
       </div>
@@ -204,7 +212,7 @@
     <p data-i18n="walkingHelpStop">先停止移动并扶稳小鸭。</p>
     <ol>
       <li><strong data-i18n="walkingHelpInstall">检查舵机安装</strong><p data-i18n="walkingHelpInstallStep">卸力后，在舵机设置的「单舵机运动控制」中核对 ID、安装位置和顺序。检查舵盘和固定螺丝是否松动。</p></li>
-      <li><a href="/calibrate.html" data-desktop-link="/calibrate.html" data-i18n="walkingHelpCalibration">打开标定</a><p data-i18n="walkingHelpCalibrationStep">先按参考图统一标定 15 个舵机，再标定 IMU，最后检查默认姿势。</p></li>
+      <li><a href="/calibrate.html" data-desktop-link="/calibrate.html" data-i18n="walkingHelpCalibration">打开标定</a><p data-i18n="walkingHelpCalibrationStep">XGO-Duck 按参考图统一标定 15 个舵机并单独标定 30 号颈部舵机；XGO-BD 使用单舵机标定依次校准全部 15 个舵机。随后标定 IMU 并检查默认姿势。</p></li>
       <li><a href="/servo.html" data-desktop-link="/servo.html" data-i18n="walkingHelpServo">打开舵机设置</a><p data-i18n="walkingHelpServoStep">扫描所有 ID，逐个写入 KP 5、KD 10，再读取核对保存值和运行值。断电重启后会加载保存值。</p></li>
     </ol>
   </div>
@@ -239,6 +247,16 @@
   <div class="dialog-head"><div><span class="eyebrow" data-i18n="pageTitle">小鸭驾驶舱</span><h2 data-i18n="settings">设置</h2></div><button id="closeConfig" class="icon-button" aria-label="关闭设置" data-i18n-aria-label="closeSettings">×</button></div>
   <nav class="settings-tabs" aria-label="设置" data-i18n-aria-label="settings"><button data-panel="quick" aria-current="page" data-i18n="general">常规</button><button data-panel="gamepad" data-i18n="gamepad">手柄</button><button data-panel="servo" data-i18n="servos">舵机</button><button data-panel="calibrate" data-i18n="calibration">校准</button></nav>
   <div id="quickPanel" class="quick-panel">
+    <section class="profile-settings">
+      <h3 data-i18n="robotProfileTitle">外观与运动模型</h3>
+      <div class="profile-settings-row">
+        <div class="profile-settings-meta">
+          <img id="settingsProfileThumb" src="/profile-duck.webp" alt="" width="40" height="40">
+          <div><strong id="settingsProfileName">XGO-Duck</strong><span id="settingsProfileSub" data-i18n="robotProfileSubDefault">XGO-Duck 经典外观</span></div>
+        </div>
+        <button id="settingsOpenProfile" type="button" data-i18n="switchAppearance">切换外观</button>
+      </div>
+    </section>
     <section class="usb-settings"><h3 data-i18n="usbConnection">USB 连接</h3><p data-i18n="usbDescription">使用 USB 摄像头、音频设备或有线手柄时，请开启 Host 模式。</p><button id="usbHost" type="button" role="switch" aria-label="USB Host" aria-checked="false" disabled>USB Host</button><p id="usbStatus" role="status"></p><p data-i18n="usbNotice">请用 Wi-Fi 连接并在小鸭停止运动后切换。切换会中断当前 USB 连接。</p></section>
     <section>
       <h3 data-i18n="speaker">扬声器</h3>
@@ -257,5 +275,5 @@
   </div>
   <div id="framePanel" hidden><p class="frame-hint" id="frameHint"></p><iframe id="settingsFrame" title="小鸭配置" data-i18n-title="configuration" src="about:blank"></iframe></div>
 </dialog>
-<script src="mobile-i18n.js?v=pad-toggle"></script><script src="mobile-fullscreen.js?v=cockpit-portrait"></script><script src="mobile-audio.js?v=20261013-live"></script><script src="mobile-tof.js?v=tof-avoidance"></script><script src="remote-control-notice.js"></script><script src="mobile-motion.js?v=align-9527"></script><script src="mobile-binding.js?v=camera-region"></script><script src="mobile.js?v=pad-toggle"></script><script src="mobile-startup.js?v=20261102-startup1"></script>
+<script src="mobile-i18n.js?v=pad-auto1"></script><script src="mobile-fullscreen.js?v=cockpit-portrait"></script><script src="mobile-audio.js?v=20261013-live"></script><script src="mobile-tof.js?v=tof-avoidance"></script><script src="remote-control-notice.js"></script><script src="mobile-motion.js?v=align-9527"></script><script src="mobile-binding.js?v=open-binding1"></script><script src="robot-profile.js?v=bd-profile3"></script><script src="mobile.js?v=pad-auto1"></script><script src="mobile-startup.js?v=20261102-startup1"></script>
 </body></html>

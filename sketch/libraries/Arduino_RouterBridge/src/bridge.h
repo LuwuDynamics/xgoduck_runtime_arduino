@@ -126,36 +126,46 @@ public:
             return false;
         }
 
-        while (true) {
-            if (k_mutex_lock(write_mutex, K_MSEC(10)) == 0) {
-                std::apply([this](const auto&... elems) {
-                    client->send_rpc(method, msg_id_wait, elems...);
-                }, callback_params);
-                if (link) sent_session = link->lastWriteSession();
-                k_mutex_unlock(write_mutex);
-                break;
-            } else {
-                k_yield();
-            }
+        // send_rpc appends a pending ID to the shared decoder. Serialize it
+        // with response removal and session reset (always write before read).
+        k_mutex_lock(write_mutex, K_FOREVER);
+        if (link) k_mutex_lock(read_mutex, K_FOREVER);
+        const bool sent = std::apply([this](const auto&... elems) {
+            return client->send_rpc(method, msg_id_wait, elems...);
+        }, callback_params);
+        bool stale = false;
+        if (link) {
+            sent_session = link->lastWriteSession();
+            stale = link->session() != sent_session || !link->connected();
+            if (sent && stale) client->cancel(msg_id_wait);
+            k_mutex_unlock(read_mutex);
+        }
+        k_mutex_unlock(write_mutex);
+        if (!sent || stale) {
+            setError(GENERIC_ERR, "Failed to send RPC in the current router session");
+            return false;
         }
 
+        const uint32_t started = k_uptime_get_32();
         while(true) {
-            if (link && link->session() != sent_session) {
-                // The session in which the call was sent has been reset: the
-                // response will never arrive
-                setError(GENERIC_ERR, "Connection with the router reset");
-                break;
-            }
             if (k_mutex_lock(read_mutex, K_MSEC(10)) == 0 ) {
+                // reset() reuses IDs from zero. Never consume or cancel an ID
+                // belonging to the next generation.
+                if (link && link->session() != sent_session) {
+                    k_mutex_unlock(read_mutex);
+                    setError(GENERIC_ERR, "Connection with the router reset");
+                    break;
+                }
                 RpcError temp_err;
                 if (client->get_response(msg_id_wait, result, temp_err)) {
                     k_mutex_unlock(read_mutex);
-                    // if (error.code == PARSING_ERR) {
-                    //     k_mutex_lock(write_mutex, K_FOREVER);
-                    //     client->notify(BRIDGE_ERROR, error.traceback);
-                    //     k_mutex_unlock(write_mutex);
-                    // }
                     setError(temp_err.code, temp_err.traceback);
+                    break;
+                }
+                if (link && k_uptime_get_32() - started >= seriallink::Timing{}.linkTimeoutMs) {
+                    client->cancel(msg_id_wait);
+                    k_mutex_unlock(read_mutex);
+                    setError(TIMEOUT_ERR, "Router RPC timed out");
                     break;
                 }
                 k_mutex_unlock(read_mutex);
@@ -274,14 +284,14 @@ public:
 
         bool res = false;
         while (true) {
+            // The update thread cannot acknowledge resets until begin()
+            // releases bridge_mutex. Include resets during the retry delay.
+            if (link_transport && link_transport->session() != seen_session) {
+                drop_session_state();
+            }
             started = call(RESET_METHOD).result(res) && res;
             if (started || !link_transport) break;
-            if (link_transport->session() == seen_session) {
-                k_msleep(250);
-                continue;
-            }
-            // The session has been reset during the call: retry in the new one
-            drop_session_state();
+            if (link_transport->session() == seen_session) k_msleep(250);
         }
         notify(SET_BUF_METHOD, BRIDGE_RPC_BUFFER_SIZE);     // no effect if Router is not exposing SET_BUF_METHOD
         k_mutex_unlock(&bridge_mutex);
@@ -318,41 +328,8 @@ public:
     }
 
     void update() {
-
         check_session();
-
-        // Lock read mutex
-        if (k_mutex_lock(&read_mutex, K_MSEC(10)) != 0 ) return;
-
-        const uint32_t session = current_session();
-        RPCRequest<BRIDGE_RPC_BUFFER_SIZE> req;
-        if (!server->get_rpc(req)) {
-            k_mutex_unlock(&read_mutex);
-            k_msleep(1);
-            return;
-        }
-
-        k_mutex_unlock(&read_mutex);
-
-        server->process_request(req);
-
-        // The request came from a session that has been reset: nobody is
-        // waiting for the response anymore
-        if (current_session() != session) return;
-
-        // Lock write mutex
-        while (true) {
-
-            if (k_mutex_lock(&write_mutex, K_MSEC(10)) == 0){
-                server->send_response(req);
-                k_mutex_unlock(&write_mutex);
-                break;
-            } else {
-                k_yield();
-            }
-
-        }
-
+        process_next_request("");
     }
 
     template<typename... Args>
@@ -395,12 +372,16 @@ private:
     // Discards the data received in the sessions that have been reset, and
     // lets the transport deliver the data of the new session.
     void drop_session_state() {
-        const uint32_t session = link_transport->session();
+        // A writer now exits on reset without waiting for this acknowledgement.
+        // Keep reset, ID reuse and ack atomic with respect to both RPC paths.
+        k_mutex_lock(&write_mutex, K_FOREVER);
         k_mutex_lock(&read_mutex, K_FOREVER);
+        const uint32_t session = link_transport->session();
         client->get_decoder()->reset();
-        k_mutex_unlock(&read_mutex);
         seen_session = session;
         link_transport->ackReset(session);
+        k_mutex_unlock(&read_mutex);
+        k_mutex_unlock(&write_mutex);
     }
 
     // Handles a session reset (the router restarted or the link timed out):
@@ -411,47 +392,38 @@ private:
         drop_session_state();
         k_mutex_lock(&bridge_mutex, K_FOREVER);
         for (const auto& name : provided) {
+            if (current_session() != seen_session) break;
             bool res;
             call(BIND_METHOD, name).result(res);
         }
-        notify(SET_BUF_METHOD, BRIDGE_RPC_BUFFER_SIZE);
+        if (current_session() == seen_session) notify(SET_BUF_METHOD, BRIDGE_RPC_BUFFER_SIZE);
         k_mutex_unlock(&bridge_mutex);
     }
 
     void update_safe() {
+        process_next_request("__safe__");
+    }
 
-        // Lock read mutex
-        if (k_mutex_lock(&read_mutex, K_MSEC(10)) != 0 ) return;
-
-        RPCRequest<BRIDGE_RPC_BUFFER_SIZE> req;
+    void process_next_request(const char* tag) {
+        if (k_mutex_lock(&read_mutex, K_MSEC(10)) != 0) return;
         const uint32_t session = current_session();
-        if (!server->get_rpc(req, "__safe__")) {
+        RPCRequest<BRIDGE_RPC_BUFFER_SIZE> req;
+        // The decoder may still contain a packet from before the reset.
+        if (session != seen_session || !server->get_rpc(req, tag)) {
             k_mutex_unlock(&read_mutex);
             k_msleep(1);
             return;
         }
-
         k_mutex_unlock(&read_mutex);
 
+        if (current_session() != session) return;
         server->process_request(req);
 
-        // The request came from a session that has been reset: nobody is
-        // waiting for the response anymore
-        if (current_session() != session) return;
-
-        // Lock write mutex
-        while (true) {
-
-            if (k_mutex_lock(&write_mutex, K_MSEC(10)) == 0){
-                server->send_response(req);
-                k_mutex_unlock(&write_mutex);
-                break;
-            } else {
-                k_yield();
-            }
-
-        }
-
+        // A safe callback may outlive the reset and re-registration. Check
+        // under the same lock as ackReset; write() handles a reset after this.
+        k_mutex_lock(&write_mutex, K_FOREVER);
+        if (current_session() == session) server->send_response(req);
+        k_mutex_unlock(&write_mutex);
     }
 
     friend class BridgeClassUpdater;

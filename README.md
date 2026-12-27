@@ -1,12 +1,24 @@
-# XGO Duck AI
+# XGO-Duck / XGO-BD AI
 
-English · [简体中文](README_CN.md) · [XGO Duck Wiki](https://wiki.xgorobot.com/kb/the-xgo-series-robot/models/duck) · [FAQ](https://wiki.xgorobot.com/kb/the-xgo-series-robot/duck-troubleshooting?model=duck) · [Changelog](docs/CHANGELOG.md)
+English · [简体中文](README_CN.md) · [Official Wiki](https://wiki.xgorobot.com/kb/the-xgo-series-robot/models/duck) · [FAQ](https://wiki.xgorobot.com/kb/the-xgo-series-robot/duck-troubleshooting?model=duck) · [Changelog](docs/CHANGELOG.md)
 
-Voice chat, motion control, USB audio/video and ToF ranging for XGO Duck on Arduino UNO Q. Use a browser for everyday operation; Duck does not need a display.
+Voice chat, motion control, USB audio/video and ToF ranging for **XGO-Duck** and **XGO-BD** on Arduino UNO Q. Both models share the same hardware platform (15 servos including the beak/mouth) and the same installation package. Use a browser for everyday operation; no external display is needed.
 
 Prepare an Arduino UNO Q running official Debian 13, a carrier board, a USB data cable, a battery and servos. Voice chat needs a USB microphone and speaker. A USB camera and a VL53L5CX ToF sensor on the onboard Qwiic port are optional.
 
-The first seven steps follow the official developer guide, with this repository’s XGO Duck AI packages and startup commands.
+## Supported models
+
+| Model | Appearance | Motion model folder | Default camera orientation | Servo calibration |
+| --- | --- | --- | --- | --- |
+| **XGO-Duck** (default) | Classic duck shell | `python/` | Upright (0°) | Sitting unified calibration + separate ID 30 |
+| **XGO-BD** | BD explorer shell | `python/bd_models/` (independent model set) | Backend 180° flip enabled by default | Single-servo calibration for all 15 servos |
+
+<img src="assets/profile-bd.webp" alt="XGO-BD appearance" width="320">
+
+- **Where to switch**: After startup, click the **Appearance & models** button in the top-right header of the Control & Diagnostics page (`http://<board-ip>:9527/`), or the **Model** chip / `⚙ Settings → General` in Cockpit (`http://<board-ip>/`).
+- **Synchronized behavior & persistence**: Switching releases servo torque first, reloads the ONNX motion model bundle for that shell, and updates the unified backend camera orientation (applied consistently to Cockpit live preview, photo snapshots and AI vision). The selected model is persisted in `data/robot_profile.json` across reboots, and Cockpit keeps a manual **Flip camera** switch in the toolbar for ad-hoc adjustment.
+
+The first seven steps follow the official developer guide, with this repository’s installation packages and startup commands.
 
 **Use the prompt below to have AI complete steps 1–4 for you.** Once the assistant verifies the installation, go straight to step 5.
 
@@ -37,9 +49,9 @@ For the full package, use ModelScope first on mainland China networks and GitHub
 
 ### Full first-install ZIP
 
-Complete UNO Q initial setup and connect over Wi-Fi SSH to the official Debian 13 ARM64 image. Allow at least **2.5 GiB** of free space on the reference system. Verify the ZIP with its checksum, transfer it to UNO Q with SCP and extract it into a new directory on the board. If the servos are wired, support Duck and confirm torque is off. Stop any running Apps, then follow `INSTALL.txt` and run `bash install.sh` as `arduino`. The installer configures the 2 Mbps Bridge, enables autostart and launches the App. Continue with the checks in step 4. On the reference image, the board can install over the local network once it has the ZIP. Account binding and cloud voice need internet access.
+Complete UNO Q initial setup and connect over Wi-Fi SSH to the official Debian 13 ARM64 image. Allow at least **2.5 GiB** of free space on the reference system. Verify the ZIP with its checksum, transfer it to UNO Q with SCP and extract it into a new directory on the board. If the servos are wired, support Duck and confirm torque is off. Stop any running Apps, then follow `INSTALL.txt` and run `bash install.sh` as `arduino`. The installer configures the 2 Mbps Bridge, enables SSH / Network Mode by default (pass `--disable-ssh` to disable or `--keep-ssh` to leave unchanged), enables autostart and launches the App. Continue with the checks in step 4. On the reference image, the board can install over the local network once it has the ZIP. Account binding and cloud voice need internet access.
 
-The full package installs the App and its dependencies without reflashing the OS. Its extraction directory is separate from the fixed App destination: `/var/lib/arduino-app-cli/releases/xgoduck-ai-0-3-7-unoq` for 0.3.7. If that destination exists, the installer reuses it only when `.xgoduck-full-install.sha256` exactly matches the SHA-256 of the bundled `.ard`. A separately installed `.ard`, or a repacked file with the same version, may not meet this condition. Keep a verified working installation, or handle its directory and data under an explicit reinstall request before proceeding. Do not fabricate a receipt or overwrite the directory. [Full-package instructions](docs/full-install.txt)
+The full package installs the App and its dependencies without reflashing the OS. Its extraction directory is separate from the fixed App destination: `/var/lib/arduino-app-cli/releases/xgoduck-ai-0-3-11-unoq` for 0.3.11. If that destination exists, the installer reuses it only when `.xgoduck-full-install.sha256` exactly matches the SHA-256 of the bundled `.ard`. A separately installed `.ard`, or a repacked file with the same version, may not meet this condition. Keep a verified working installation, or handle its directory and data under an explicit reinstall request before proceeding. Do not fabricate a receipt or overwrite the directory. [Full-package instructions](docs/full-install.txt)
 
 To retain settings, first save this Duck's persistent data using the update procedure. After the full installer finishes, stop the new App and `xgoduck-ai-hardware.service`, restore the saved settings with their permissions and ownership, then start the hardware service and the new App before verification. [Migration and rollback notes (Chinese)](docs/deployment.md#更新与回退)
 
@@ -167,8 +179,8 @@ Project repository: https://github.com/LuwuDynamics/xgoduck_runtime_arduino
 3. If the servos are wired, have me support Duck and confirm torque is off. For an update, stop the old
    App, record its path and the default App, and back up the old App and data/. Keep the old App for
    rollback. Install a .ard or source ZIP into a separate directory. With both Apps stopped,
-   migrate this Duck's persistent IMU calibration, servo center records, identity, binding, region and
-   gamepad settings. Follow the legacy center migration in docs/ai-chat-en.md. Skip old .cache,
+   migrate this Duck's persistent IMU calibration, servo center records, identity, binding, region,
+   robot appearance profile (robot_profile.json) and gamepad settings. Follow the legacy center migration in docs/ai-chat-en.md. Skip old .cache,
    data/native/ and runtime sockets. Confirm that other Apps can stop and have stopped before running the
    installer or configuring the shared Router. The full package starts automatically: follow item 4
    to stop services before migrating data and handle any existing destination first. Use only one route in items 4–6.
@@ -256,9 +268,11 @@ Project repository: https://github.com/LuwuDynamics/xgoduck_runtime_arduino
    checksum, running version, path and checks.
    Report the IP confirmed after reboot and the two working URLs, http://<board-ip>/ and
    http://<board-ip>:9527/, with the board’s actual IP.
-   Once installed, send me back to README steps 5–8: number the servos, assemble Duck, calibrate all
-   15 servo centers together, set ID 30 separately, calibrate the IMU, then check Default pose, bind an
-   account and select an agent. Point me to the next unfinished step.
+   Once installed, send me back to README steps 5–8: number the servos, assemble the robot, calibrate
+   the servos for the selected shell (for XGO-Duck, calibrate all 15 servo centers together and set ID 30
+   separately; for XGO-BD, switch to XGO-BD and calibrate all 15 servos with Single-servo calibration),
+   calibrate the IMU, then check Default pose, bind an account and select an agent. Point me to the next
+   unfinished step.
 ```
 
 [duck-releases]: https://github.com/LuwuDynamics/xgoduck_runtime_arduino/releases
@@ -275,13 +289,20 @@ Project repository: https://github.com/LuwuDynamics/xgoduck_runtime_arduino
 
 Connect one servo at a time. Set its ID for the intended joint, verify it and label the servo. [Servo setup guide](https://wiki.xgorobot.com/kb/the-xgo-series-robot/duck-guide-05?model=duck)
 
-## 6. Assemble XGO Duck
+## 6. Assemble XGO-Duck / XGO-BD
 
-Match each servo ID and orientation to the assembly diagrams, then assemble the body and connect the audio and video hardware. [Assembly and wiring guide](https://wiki.xgorobot.com/kb/the-xgo-series-robot/duck-guide-06?model=duck)
+Match each servo ID and orientation to the assembly diagrams, then assemble the body and connect the audio and video hardware. If you are building **XGO-BD**, switch the robot appearance to **XGO-BD** in the web header after power-on before calibrating and walking. [Assembly and wiring guide](https://wiki.xgorobot.com/kb/the-xgo-series-robot/duck-guide-06?model=duck)
 
 ## 7. IMU and servo calibration
 
-Follow the calibration page to calibrate the servos and IMU. Check the default pose before taking the first steps. [Calibration and first walk guide](https://wiki.xgorobot.com/kb/the-xgo-series-robot/duck-guide-07?model=duck)
+Open the calibration page (`http://<board-ip>:9527/calibrate.html`) and follow the flow for your active model. Check the default pose before taking the first steps. [Calibration and first walk guide](https://wiki.xgorobot.com/kb/the-xgo-series-robot/duck-guide-07?model=duck)
+
+- **XGO-Duck**: Complete `01 Set the servo centers` (sitting unified calibration for all 15 servos) → `02 Calibrate the neck servo (ID 30) separately` → `03 IMU calibration` → `04 Check the default pose`. If an individual joint still looks slightly off, expand **Single-servo calibration** at the bottom to touch it up.
+- **XGO-BD (single-servo calibration)**:
+  1. Switch **Appearance & models** in the top-right header to **XGO-BD** first. Because the XGO-BD shell geometry differs from the XGO-Duck sitting calibration pose, `/calibrate.html` automatically hides sitting unified calibration and separate ID 30 calibration, and promotes **01 Single-servo calibration** to the top.
+  2. Confirm all servos are unloaded and support XGO-BD, then step through all 15 servos in the selector (recommended order: **Left leg 10–14 → Right leg 20–24 → Head & mouth 30–34**).
+  3. Match each unloaded joint to its reference photo and diagram (orange marks the active joint; align it to the **green dashed line**; red indicates misalignment), then click **Set center for ID XX**. Calibrated servos are marked with `✓`, stay held at center, and update the session counter (`Calibrated in this session: X / 15`) so you can continue straight to the next joint. Click **Unload all** if you need to readjust a joint that is already holding.
+  4. Once all 15 servos are calibrated, click **Unload all**, then complete **02 IMU calibration** and **03 Check the default pose** before walking.
 
 ## 8. Bind an account and select an agent
 

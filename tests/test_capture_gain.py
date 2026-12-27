@@ -115,7 +115,7 @@ async def check():
          patch('sounddevice._initialize'), patch('voice_process.prepare_capture'), \\
          patch('voice_process.prepare_portaudio', return_value=Path(os.environ['DUCK_DATA_DIR']) / 'alsa.conf'):
         app = runtime.build_application(cards)
-    audio = Mock()
+    audio = Mock(_capture_enabled=False)
     app.config['audio_factory'] = Mock(return_value=audio)
     class Boundary(Exception): pass
     audio.start.side_effect = Boundary
@@ -126,8 +126,25 @@ async def check():
         assert abs(audio.input_transform.__self__.gain - 10**.3) < 1e-8
         assert app.config['wakeword']['shared_capture'] is True
         args = app.config['audio_factory'].call_args.kwargs
-        assert args['prebuffer_ms'] == 360 and args['output_latency'] == .5
+        if runtime._native_audio_enabled():
+            assert args['prebuffer_ms'] == 120 and args['adaptive_prebuffer'] is True
+            assert args['aec_ref_delay_ms'] == 100
+            assert args['native_input']['device'] == 'hw:1,0' and args['native_input']['period_ms'] == 20
+            assert args['native_output']['device'] == 'hw:1,0' and args['native_output']['buffer_ms'] == 60
+        else:
+            assert args['prebuffer_ms'] == 360 and args['aec_ref_delay_ms'] == 600
+        assert args['output_latency'] == .5
         assert args['input_latency'] == .32 and args['input_device'] == 0
+        # Verify explicit PortAudio fallback preserves legacy 360ms/600ms buffers.
+        with patch.dict(os.environ, {'XIAOZHI_AUDIO_BACKEND': 'portaudio'}), \\
+             patch('sounddevice.query_devices', return_value=devices), patch('sounddevice._terminate'), \\
+             patch('sounddevice._initialize'), patch('voice_process.prepare_capture'), \\
+             patch('voice_process.prepare_portaudio', return_value=Path(os.environ['DUCK_DATA_DIR']) / 'alsa.conf'):
+            fallback_app = runtime.build_application(cards)
+        fb_audio = fallback_app.config['audio']
+        assert fb_audio['prebuffer_ms'] == 360 and fb_audio['aec_ref_delay_ms'] == 600
+        assert 'native_input' not in fb_audio and 'native_output' not in fb_audio
+        await fallback_app.shutdown()
         with patch.object(runtime.volume, 'pcm', return_value=b'processed') as volume:
             assert audio.output_transform(b'input') == b'processed'
             volume.assert_called_once_with(b'input', attenuation=1.)

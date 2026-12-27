@@ -385,6 +385,13 @@ class WakeWordManager:
 
     def _listen_loop(self):
         """后台线程用配置的步长检测 2 秒音频窗口。"""
+        # Lower only this heavy inference thread's niceness on Linux so zero-GIL
+        # native audio I/O threads on the same cores (nice=0) always preempt it.
+        try:
+            if hasattr(os, "setpriority") and hasattr(threading, "get_native_id"):
+                os.setpriority(os.PRIO_PROCESS, threading.get_native_id(), 10)
+        except OSError:
+            pass
         if not self._shared_input:
             try:
                 import sounddevice as sd

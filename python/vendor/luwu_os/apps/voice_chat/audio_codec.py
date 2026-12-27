@@ -29,6 +29,24 @@ finally:
 import sounddevice as sd
 
 
+def _identity_pcm(pcm: bytes) -> bytes:
+    return pcm
+
+
+_identity_pcm.scalar_gain = lambda: 1.0
+
+
+def _lower_current_thread_nice(delta: int = 10):
+    """Best-effort lower priority of the calling Linux worker thread (TID only).
+    Keeps pure-C ALSA audio threads at nice=0 while ML/AEC/Opus threads yield."""
+    if not hasattr(os, "setpriority") or not hasattr(threading, "get_native_id"):
+        return
+    try:
+        os.setpriority(os.PRIO_PROCESS, threading.get_native_id(), delta)
+    except OSError:
+        pass
+
+
 class AudioConfig:
     INPUT_SAMPLE_RATE = 16000
     OUTPUT_SAMPLE_RATE = 16000  # 服务器 hello 会纠正 (服务端 TTS 即 16k opus)
@@ -95,18 +113,29 @@ class LocalAEC:
             try:
                 from libs.dtln_aec import DtlnAecEngine, GccPhatDelayTracker
                 self._dtln_engine = DtlnAecEngine(sample_rate=sample_rate)
+                ref_ms = float(ref_delay_ms)
+                max_lag_ms = min(1500.0, max(1000.0, ref_ms + 400.0))
+                if ref_ms >= 300.0:
+                    min_lag_ms = min(460.0, max(0.0, ref_ms * 0.76))
+                    safe_reset_cap_ms = max(560.0, min(600.0, ref_ms))
+                else:
+                    # Low-latency native ALSA path (typical loop 60-180 ms):
+                    # permit fast locks down to 20 ms while keeping upper search
+                    # broad enough to recover even if USB buffering spikes.
+                    min_lag_ms = max(0.0, min(20.0, ref_ms * 0.25))
+                    safe_reset_cap_ms = min(560.0, max(60.0, ref_ms))
                 self._dtln_delay = GccPhatDelayTracker(
                     sample_rate=sample_rate,
                     initial_delay_ms=ref_delay_ms,
-                    min_lag_ms=min(460.0, max(0.0, float(ref_delay_ms) * 0.76)),
-                    # Physical path = output latency + input latency + burst slack (UNO Q: 560-780 ms).
+                    min_lag_ms=min_lag_ms,
+                    # Physical path = output latency + input latency + burst slack.
                     # Longer lags are only PHAT artifacts on a silent/stale reference ring.
-                    max_lag_ms=min(1500.0, max(1000.0, float(ref_delay_ms) + 400.0)),
+                    max_lag_ms=max_lag_ms,
                     # Real speech echo peaks on UNO Q are PSR >= 14; rejecting < 13.0
                     # stops weak harmonic sidelobes (PSR 10.9-11.7) from locking late
                     # and poisoning the next music/barge-in turn.
                     psr_lock=13.0,
-                    safe_reset_cap_ms=max(560.0, min(600.0, float(ref_delay_ms))),
+                    safe_reset_cap_ms=safe_reset_cap_ms,
                 )
                 ring_samples = int(self.sample_rate * self.REF_BUFFER_MS / 1000)
                 self._dtln_ref_ring = np.zeros(ring_samples, dtype=np.int16)
@@ -544,7 +573,8 @@ class LocalAEC:
 class AudioCodec:
     def __init__(self, input_rate=None, output_rate=None, frame_ms=None,
                  aec_ref_delay_ms=120, input_device=None, output_device=None, output_latency=None,
-                 prebuffer_ms=None, input_latency=None, input_channels=1):
+                 prebuffer_ms=None, input_latency=None, input_channels=1,
+                 native_input=None, native_output=None, adaptive_prebuffer=False):
         if type(input_channels) is not int or input_channels not in (1, 2):
             raise ValueError('input_channels must be 1 or 2')
         self.input_channels = input_channels
@@ -560,9 +590,19 @@ class AudioCodec:
         self.output_latency = output_latency
         self.input_latency = input_latency
         self.input_device, self.output_device = input_device, output_device
+        self._native_input_cfg = dict(native_input) if native_input else None
+        self._native_output_cfg = dict(native_output) if native_output else None
+        self._native_out = None
+        self._native_in = None
+        self._last_native_gain = None
+        self._last_native_underruns = 0
+        self._last_native_starvations = 0
+        self._last_native_overruns = 0
+        self._capture_queue_peak_ms = 0.0
         self.input_transform = lambda pcm: pcm
-        self.output_transform = lambda pcm: pcm
+        self.output_transform = _identity_pcm
         self.output_observer = self.output_reset_observer = None
+        self.on_prebuffer_released = None
         self.input_rate = input_rate or AudioConfig.INPUT_SAMPLE_RATE
         self.output_rate = output_rate or AudioConfig.OUTPUT_SAMPLE_RATE
         self.frame_ms = frame_ms or AudioConfig.FRAME_DURATION_MS
@@ -573,6 +613,11 @@ class AudioCodec:
         self.prebuffer_frames = (AudioConfig.PREBUFFER_FRAMES if prebuffer_ms is None else
                                  math.ceil(prebuffer_ms / self.frame_ms))
         self.prebuffer_ms = prebuffer_ms
+        self._base_prebuffer_frames = self.prebuffer_frames
+        self._adaptive_prebuffer = bool(adaptive_prebuffer)
+        self._adaptive_prebuf_max = max(self._base_prebuffer_frames, math.ceil(360 / self.frame_ms))
+        self._adaptive_clean_turns = 0
+        self._turn_starved = False
 
         self.input_frame_size = int(self.input_rate * self.frame_ms / 1000)
         self.output_frame_size = int(self.output_rate * self.frame_ms / 1000)
@@ -682,21 +727,132 @@ class AudioCodec:
         self._decode_active = False
 
     # ---------- 流管理 ----------
+    def _open_native_output(self):
+        cfg = self._native_output_cfg
+        if not cfg:
+            return None
+        try:
+            from libs.audio_io import NativeAlsaOutput
+            out = NativeAlsaOutput(
+                device=cfg["device"],
+                app_rate=self.output_rate,
+                period_ms=int(cfg.get("period_ms", 20)),
+                buffer_ms=int(cfg.get("buffer_ms", 60)),
+            )
+            if self._pcm_generation:
+                out.flush(self._pcm_generation)
+            if self._reference_generation:
+                out.reset_ref(self._reference_generation)
+            if self._opus_fed and self._prebuf is None:
+                out.set_opus_fed(True)
+            print(f"[audio] 原生C音频输出已启动: {cfg['device']} "
+                  f"(hw={out.hw_rate}Hz/{out.hw_channels}ch, "
+                  f"period={out.period_frames}f, buffer={out.buffer_frames}f, "
+                  f"latency={out.latency * 1000:.1f}ms)", flush=True)
+            return out
+        except Exception as e:
+            print(f"[audio] 原生C音频输出启动失败，回退 PortAudio: {e}", flush=True)
+            return None
+
+    def _open_native_input(self):
+        cfg = self._native_input_cfg
+        if not cfg:
+            return None
+        if self._native_output_cfg is not None and self._native_out is None:
+            return None
+        try:
+            from libs.audio_io import NativeAlsaInput
+            inp = NativeAlsaInput(
+                device=cfg["device"],
+                app_rate=self.input_rate,
+                hw_rate_hint=int(cfg.get("hw_rate", 0) or 0),
+                channels=self.input_channels,
+                period_ms=int(cfg.get("period_ms", 20)),
+                buffer_ms=int(cfg.get("buffer_ms", 80)),
+                linked_out=self._native_out,
+            )
+            print(f"[audio] 原生C音频采集已启动: {cfg['device']} "
+                  f"(hw={inp.hw_rate}Hz/{inp.hw_channels}ch -> app={self.input_rate}Hz/{self.input_channels}ch, "
+                  f"period={inp.period_frames}f, buffer={inp.buffer_frames}f, "
+                  f"latency={inp.latency * 1000:.1f}ms)", flush=True)
+            return inp
+        except Exception as e:
+            print(f"[audio] 原生C音频采集启动失败，回退 PortAudio: {e}", flush=True)
+            return None
+
+    def _sync_native_output_gain(self) -> bool:
+        """Sync scalar output gain to the C ALSA thread.
+
+        Returns True when the C engine handles output_transform directly;
+        returns False when a custom non-scalar transform must run in Python.
+        """
+        out = self._native_out
+        if out is None:
+            return False
+        scalar_fn = getattr(self.output_transform, "scalar_gain", None)
+        if callable(scalar_fn):
+            try:
+                gain = float(scalar_fn())
+            except Exception:
+                gain = 1.0
+            if gain != self._last_native_gain:
+                out.set_gain(gain)
+                self._last_native_gain = gain
+            return True
+        if self._last_native_gain != 1.0:
+            out.set_gain(1.0)
+            self._last_native_gain = 1.0
+        return False
+
+    def _write_native_pcm(self, pcm: bytes, *, is_speech: bool, generation: int, opus_generation=None):
+        """Write mono PCM16 into the C playback ring without losing samples on backpressure."""
+        out = self._native_out
+        if out is None or not pcm:
+            return
+        if not self._sync_native_output_gain():
+            pcm = self.output_transform(pcm)
+        offset = 0
+        total = len(pcm) & ~1
+        deadline = time.monotonic() + 4.0
+        while offset < total and self._running:
+            if generation != self._pcm_generation:
+                return
+            if opus_generation is not None and opus_generation != self._opus_generation:
+                return
+            written = out.write(pcm[offset:total], is_speech=is_speech, generation=generation)
+            if written > 0:
+                offset += written * 2
+            elif written == 0:
+                return
+            else:
+                if time.monotonic() >= deadline:
+                    return
+                time.sleep(0.02)
+
     def start(self):
         """启动音频工作线程。由应用决定何时打开输入流。"""
         if self._running:
             return
         self._running = True
 
-        # 输出流用回调模式: 回调消费数据的时刻即设备时间轴,
-        # 在此处喂 AEC far 参考 (含静音块), 保证参考与采集时间轴严格平行
-        self.output_stream = sd.RawOutputStream(
-            device=self.output_device,
-            samplerate=self.output_rate, channels=AudioConfig.CHANNELS,
-            dtype="int16", blocksize=self.output_frame_size,
-            latency=self.output_latency,
-            callback=self._output_callback)
-        self.output_stream.start()
+        native_out = self._open_native_output()
+        if native_out is not None:
+            self._native_out = native_out
+            self.output_stream = native_out
+            self._last_native_gain = None
+            self._last_native_underruns = 0
+            self._last_native_starvations = 0
+            self._sync_native_output_gain()
+        else:
+            # 输出流用回调模式: 回调消费数据的时刻即设备时间轴,
+            # 在此处喂 AEC far 参考 (含静音块), 保证参考与采集时间轴严格平行
+            self.output_stream = sd.RawOutputStream(
+                device=self.output_device,
+                samplerate=self.output_rate, channels=AudioConfig.CHANNELS,
+                dtype="int16", blocksize=self.output_frame_size,
+                latency=self.output_latency,
+                callback=self._output_callback)
+            self.output_stream.start()
         self._output_started_at = time.monotonic()
         self._output_stall_reported = False
 
@@ -709,6 +865,17 @@ class AudioCodec:
         """Open capture with bounded callback work and worker-side near/far pairing."""
         with self._lock:
             if self.input_stream is not None:
+                return
+            native_in = self._open_native_input()
+            if native_in is not None:
+                self._last_input_at = None
+                self._last_native_overruns = 0
+                self._capture_generation += 1
+                self._native_in = native_in
+                self.input_stream = native_in
+                if self._native_out is not None:
+                    self._native_out.set_track_far_drops(True)
+                self._sync_native_output_gain()
                 return
             stream = None
             try:
@@ -734,9 +901,18 @@ class AudioCodec:
     def close_input(self):
         """停止采集并释放设备。PortAudio 等当前回调结束后才返回。"""
         with self._lock:
+            native_in, self._native_in = self._native_in, None
             stream, self.input_stream = self.input_stream, None
             self._capture_generation += 1
-        if stream:
+            self._capture_last_seq = None
+            if self._native_out is not None:
+                self._native_out.set_track_far_drops(False)
+        if native_in is not None:
+            try:
+                native_in.close()
+            except Exception:
+                pass
+        elif stream:
             try:
                 stream.stop()
                 stream.close()
@@ -744,6 +920,7 @@ class AudioCodec:
                 pass
         with self._near_q_lock:
             self._near_q.clear()
+        self._sync_native_output_gain()
         note_stop = getattr(self.aec, "note_input_stop", None)
         if callable(note_stop):
             note_stop()
@@ -756,11 +933,19 @@ class AudioCodec:
             if t and t.is_alive():
                 t.join(timeout=2.0)
         self.close_input()
-        for s in (self.output_stream,):
+        native_out, self._native_out = self._native_out, None
+        out_stream, self.output_stream = self.output_stream, None
+        if native_out is not None:
             try:
-                if s and not self._output_stall_reported:
-                    s.stop()
-                    s.close()
+                if not self._output_stall_reported:
+                    native_out.close()
+            except Exception:
+                pass
+        elif out_stream is not None:
+            try:
+                if not self._output_stall_reported:
+                    out_stream.stop()
+                    out_stream.close()
             except Exception:
                 pass
         self.aec.close()
@@ -775,8 +960,17 @@ class AudioCodec:
     def set_capture_enabled(self, enabled: bool, *, after_playback=None):
         """Optionally accept only samples recorded after the current playback."""
         if after_playback is not None:
-            with self._play_pcm_lock:
-                after_playback = max(after_playback, self._audible_until)
+            if self._native_out is not None:
+                st = self._native_out.stats()
+                audible = st.audible_until_ns / 1e9 if st.audible_until_ns else 0.0
+                if st.queued_samples > 0:
+                    queued_s = st.queued_samples / float(self.output_rate)
+                    base = max(audible, time.monotonic() + self._native_out.latency)
+                    audible = base + queued_s
+                after_playback = max(after_playback, audible)
+            else:
+                with self._play_pcm_lock:
+                    after_playback = max(after_playback, self._audible_until)
         with self._near_q_lock:
             was = self._capture_enabled
             self._capture_enabled = enabled
@@ -785,8 +979,11 @@ class AudioCodec:
             if not enabled:
                 self._capture_after = None
                 self._near_q.clear()  # 停捕即丢弃已攒近端 (过时数据)
+                if self._native_in is not None:
+                    self._native_in.clear()
             elif after_playback is not None:
                 self._capture_after = after_playback
+        self._sync_native_output_gain()
         # The worker recalibrates after draining this generation's far watermark.
         # Calibrating here would race queued reference work from the old turn.
 
@@ -832,7 +1029,13 @@ class AudioCodec:
         self._max_input_work_ms = max(self._max_input_work_ms, (time.monotonic() - started) * 1000)
 
     def _capture_loop(self):
+        # Yield Python capture/DTLN-AEC/Opus work to nice=0 C ALSA threads on CPU 2/3.
+        _lower_current_thread_nice(10)
         while self._running:
+            native_in = self._native_in
+            if native_in is not None:
+                self._capture_step_native(native_in)
+                continue
             if self.input_stream is None:
                 self._drain_far()
                 time.sleep(0.02)
@@ -847,79 +1050,126 @@ class AudioCodec:
                 time.sleep(0.005)
                 continue
             generation, pcm, far_seq, captured_at, overflows, sequence = block
-            previous = self._capture_last_seq
-            self._capture_last_seq = sequence
-            started = time.monotonic()
-            try:
-                self._drain_far(through=far_seq)
-                if (not capturing or not cancel_echo or pcm is None
-                        or generation != self._capture_generation) and self.aec.available:
-                    track = getattr(self.aec, "track_idle_input", None)
-                    if callable(track):
-                        track(self.input_frame_size)
-                if (pcm is None or (not capturing and idle_sink is None) or self.on_audio_frame is None
-                        or generation != self._capture_generation):
-                    continue
-                self._max_capture_age_ms = max(self._max_capture_age_ms, (started - captured_at) * 1000)
-                if len(pcm) != self.input_frame_size * 2 * self.input_channels:
-                    continue
-                if self.input_channels > 1:
-                    if self.input_downmix is None:
-                        raise ValueError('multichannel capture requires an explicit mono selector')
-                    pcm = self.input_downmix(pcm)
-                    if len(pcm) != self.input_frame_size * 2:
-                        raise ValueError('mono selector returned an invalid frame')
-                ran_aec = False
-                aec_avail = self.aec.available
-                if capturing:
-                    self._dump("near", pcm)
-                    if aec_avail and cancel_echo:
-                        if wake_sink is not None:
-                            # Wake detection always uses raw pre-AEC audio so
-                            # double-talk suppression/resynthesis cannot erase
-                            # the wake word during loud music or TTS playback.
-                            wake_pcm = self.input_transform(pcm)
-                        sync = (generation, overflows)
-                        skipped = previous is not None and sequence != previous + 1
-                        prev_overflows = self._capture_sync[1] if self._capture_sync is not None else overflows
-                        overflow_changed = overflows != prev_overflows
-                        if sync != self._capture_sync or skipped:
-                            # Re-anchor after the far history for this block has arrived.
-                            if getattr(self.aec, "backend", None) == "dtln_aec":
-                                self.aec.calibrate(clear_history=bool(skipped or overflow_changed))
-                            else:
-                                self.aec.calibrate()
-                            self._capture_sync = sync
-                        n_sub = self.input_frame_size // self.aec.sub_frame_size
-                        far = self.aec.pop_reference(max(1, n_sub))
-                        pcm = self.aec.process(pcm, far)
-                        ran_aec = True
-                        self._aec_frames += 1
-                        self._dump("aec_out", pcm)
-                    else:
-                        self._capture_sync = None
-                # Product capture gain runs once per path in this worker,
-                # without changing AEC near/far levels or the real-time callback.
-                pcm = self.input_transform(pcm)
-                if generation != self._capture_generation:
-                    continue
-                if idle_sink is not None:
-                    idle_sink(pcm, captured_at, overflows, sequence)
-                    continue  # The local detector consumes PCM; idle audio never needs Opus.
-                if wake_sink is not None:
-                    wake_sink(wake_pcm if ran_aec else pcm, captured_at, overflows, sequence)
-                opus = self.opus_encoder.encode(pcm, self.input_frame_size)
-                if (self._running and self.input_stream is not None
-                        and generation == self._capture_generation
-                        and (self._capture_enabled or self.on_idle_audio is not None)):
-                    self.on_audio_frame(opus)
-            except Exception as e:
-                self._capture_sync = None
-                print(f"[audio] 采集异常: {e}")
-                time.sleep(0.1)
-            finally:
-                self._max_capture_work_ms = max(self._max_capture_work_ms,
-                                                (time.monotonic() - started) * 1000)
+            self._process_capture_block(
+                generation, pcm, far_seq, captured_at, overflows, sequence,
+                capturing, idle_sink, wake_sink, cancel_echo,
+            )
+
+    def _capture_step_native(self, native_in):
+        res = native_in.read(self.input_frame_size, timeout_ms=40)
+        if res is False:
+            time.sleep(0.01)
+            return
+        if res is None:
+            return
+        pcm, meta = res
+        now = time.monotonic()
+        with self._near_q_lock:
+            generation = self._capture_generation
+            capturing = self._capture_enabled
+            idle_sink = self.on_idle_audio if not capturing else None
+            wake_sink = self.on_chat_wake_audio if capturing else None
+            cancel_echo = self.aec_enabled or self.wake_echo_cancel
+            accept = capturing or idle_sink is not None
+            if accept and self._capture_after is not None:
+                adc_start_s = meta.adc_start_ns / 1e9 if meta.adc_start_ns else (now - self.frame_ms / 1000.0)
+                accept = adc_start_s >= self._capture_after
+                if accept:
+                    self._capture_after = None
+        if not accept:
+            pcm = None
+        overflows = int(meta.overruns)
+        if overflows > self._last_native_overruns:
+            delta = overflows - self._last_native_overruns
+            self._last_native_overruns = overflows
+            self._input_overflows = overflows
+            now_wall = time.time()
+            if now_wall - self._status_log_ts >= 1.0:
+                self._status_log_ts = now_wall
+                print(f"[audio] 采集流异常: native ALSA overrun/drop (+{delta}, total={overflows}); "
+                      f"capture={self.capture_status()}", flush=True)
+        captured_at = meta.captured_ns / 1e9 if meta.captured_ns else now
+        far_seq = int(meta.far_seq) if self._native_out is not None else None
+        self._process_capture_block(
+            generation, pcm, far_seq, captured_at, overflows, int(meta.seq),
+            capturing, idle_sink, wake_sink, cancel_echo,
+        )
+
+    def _process_capture_block(self, generation, pcm, far_seq, captured_at, overflows, sequence,
+                               capturing, idle_sink, wake_sink, cancel_echo):
+        previous = self._capture_last_seq
+        self._capture_last_seq = sequence
+        started = time.monotonic()
+        try:
+            self._drain_far(through=far_seq)
+            if (not capturing or not cancel_echo or pcm is None
+                    or generation != self._capture_generation) and self.aec.available:
+                track = getattr(self.aec, "track_idle_input", None)
+                if callable(track):
+                    track(self.input_frame_size)
+            if (pcm is None or (not capturing and idle_sink is None) or self.on_audio_frame is None
+                    or generation != self._capture_generation):
+                return
+            self._max_capture_age_ms = max(self._max_capture_age_ms, max(0.0, (started - captured_at) * 1000))
+            if len(pcm) != self.input_frame_size * 2 * self.input_channels:
+                return
+            if self.input_channels > 1:
+                if self.input_downmix is None:
+                    raise ValueError('multichannel capture requires an explicit mono selector')
+                pcm = self.input_downmix(pcm)
+                if len(pcm) != self.input_frame_size * 2:
+                    raise ValueError('mono selector returned an invalid frame')
+            ran_aec = False
+            aec_avail = self.aec.available
+            if capturing:
+                self._dump("near", pcm)
+                if aec_avail and cancel_echo:
+                    if wake_sink is not None:
+                        # Wake detection always uses raw pre-AEC audio so
+                        # double-talk suppression/resynthesis cannot erase
+                        # the wake word during loud music or TTS playback.
+                        wake_pcm = self.input_transform(pcm)
+                    sync = (generation, overflows)
+                    skipped = previous is not None and sequence != previous + 1
+                    prev_overflows = self._capture_sync[1] if self._capture_sync is not None else overflows
+                    overflow_changed = overflows != prev_overflows
+                    if sync != self._capture_sync or skipped:
+                        # Re-anchor after the far history for this block has arrived.
+                        if getattr(self.aec, "backend", None) == "dtln_aec":
+                            self.aec.calibrate(clear_history=bool(skipped or overflow_changed))
+                        else:
+                            self.aec.calibrate()
+                        self._capture_sync = sync
+                    n_sub = self.input_frame_size // self.aec.sub_frame_size
+                    far = self.aec.pop_reference(max(1, n_sub))
+                    pcm = self.aec.process(pcm, far)
+                    ran_aec = True
+                    self._aec_frames += 1
+                    self._dump("aec_out", pcm)
+                else:
+                    self._capture_sync = None
+            # Product capture gain runs once per path in this worker,
+            # without changing AEC near/far levels or the real-time callback.
+            pcm = self.input_transform(pcm)
+            if generation != self._capture_generation:
+                return
+            if idle_sink is not None:
+                idle_sink(pcm, captured_at, overflows, sequence)
+                return  # The local detector consumes PCM; idle audio never needs Opus.
+            if wake_sink is not None:
+                wake_sink(wake_pcm if ran_aec else pcm, captured_at, overflows, sequence)
+            opus = self.opus_encoder.encode(pcm, self.input_frame_size)
+            if (self._running and self.input_stream is not None
+                    and generation == self._capture_generation
+                    and (self._capture_enabled or self.on_idle_audio is not None)):
+                self.on_audio_frame(opus)
+        except Exception as e:
+            self._capture_sync = None
+            print(f"[audio] 采集异常: {e}")
+            time.sleep(0.1)
+        finally:
+            self._max_capture_work_ms = max(self._max_capture_work_ms,
+                                            (time.monotonic() - started) * 1000)
 
     # ---------- 播放 ----------
     def write_opus(self, opus_data: bytes):
@@ -935,14 +1185,18 @@ class AudioCodec:
             if gap > 150:
                 # PCM 水位一并打出: 间隙结束时刻的真实缓冲深度,
                 # lead_start = gap + 水位 - PLC垫入, 可直接还原服务端超前量 (验证 max_lead)
-                with self._play_pcm_lock:
-                    pcm_ms = len(self._play_pcm_buf) * 1000 // (2 * self.output_rate)
+                if self._native_out is not None:
+                    pcm_ms = int(self._native_out.stats().queued_samples) * 1000 // self.output_rate
+                else:
+                    with self._play_pcm_lock:
+                        pcm_ms = len(self._play_pcm_buf) * 1000 // (2 * self.output_rate)
                 print(f"[audio] opus 供数间隙 {gap:.0f}ms "
                       f"(间隙前队列={self.play_queue.qsize()}, "
                       f"PCM水位={pcm_ms}ms)")
         self._last_opus_time = now
         if not self._opus_fed:
             self._opus_fed = True  # TTS 音频开始供数 (欠载检测以此为播报期起点)
+            self._turn_starved = False
             if self._output_phase_changed:
                 self._output_phase_changed = False
                 unlock = getattr(self.aec, "unlock_delay", None)
@@ -964,8 +1218,17 @@ class AudioCodec:
                 return
             for pkt in self._prebuf:
                 self._put_play(pkt)
-            print(f"[audio] 预缓冲放行 {len(self._prebuf)}帧 (开局攒集完成)")
+            if self._native_out is not None:
+                self._native_out.set_opus_fed(True)
+            n_released = len(self._prebuf)
+            print(f"[audio] 预缓冲放行 {n_released}帧 (开局攒集完成)")
             self._prebuf = None
+            cb = self.on_prebuffer_released
+            if callable(cb):
+                try:
+                    cb(n_released, self._current_hw_delay_ms())
+                except Exception:
+                    pass
         else:
             self._put_play(opus_data)
         if not self._plc_stopped:
@@ -991,13 +1254,55 @@ class AudioCodec:
         保证 is_playback_idle 及时判闲、状态机不被垫帧卡住。
         同时放行预缓冲残余: 超短回答 (<PREBUFFER_FRAMES 帧) 攒不满,
         若不放行, is_playback_idle 会立即判闲 → 状态机清队列时连音频一起丢掉"""
+        had_tts = self._opus_fed
         self._plc_stopped = True
         self._plc_count = AudioConfig.PLC_MAX_FRAMES
         if self._prebuf is not None:
             for pkt in self._prebuf:
                 self._put_play(pkt)
-            print(f"[audio] 预缓冲残余放行 {len(self._prebuf)}帧 (tts stop)")
+            if self._native_out is not None and self._prebuf:
+                self._native_out.set_opus_fed(True)
+            n_released = len(self._prebuf)
+            print(f"[audio] 预缓冲残余放行 {n_released}帧 (tts stop)")
             self._prebuf = None
+            cb = self.on_prebuffer_released
+            if n_released and callable(cb):
+                try:
+                    cb(n_released, self._current_hw_delay_ms())
+                except Exception:
+                    pass
+        if had_tts and self._adaptive_prebuffer:
+            self._sync_native_output_events()
+            self._update_adaptive_prebuffer_locked()
+
+    def _current_hw_delay_ms(self) -> float:
+        if self._native_out is not None:
+            st = self._native_out.stats()
+            if st.hw_rate > 0 and st.hw_delay_frames > 0:
+                return round(int(st.hw_delay_frames) * 1000.0 / int(st.hw_rate), 1)
+            return round(self._native_out.latency * 1000.0, 1)
+        try:
+            if self.output_stream is not None and self.output_stream.latency:
+                return round(float(self.output_stream.latency) * 1000.0, 1)
+        except Exception:
+            pass
+        return round((self.output_latency or 0.0) * 1000.0, 1)
+
+    def _update_adaptive_prebuffer_locked(self):
+        if self._turn_starved:
+            self._adaptive_clean_turns = 0
+            if self.prebuffer_frames < self._adaptive_prebuf_max:
+                self.prebuffer_frames += 1
+                print(f"[audio] 自适应预缓冲上调: {self.prebuffer_frames}帧 "
+                      f"({self.prebuffer_frames * self.frame_ms}ms)", flush=True)
+        else:
+            self._adaptive_clean_turns += 1
+            if self._adaptive_clean_turns >= 2 and self.prebuffer_frames > self._base_prebuffer_frames:
+                self.prebuffer_frames -= 1
+                self._adaptive_clean_turns = 0
+                print(f"[audio] 自适应预缓冲回调: {self.prebuffer_frames}帧 "
+                      f"({self.prebuffer_frames * self.frame_ms}ms)", flush=True)
+        self._turn_starved = False
 
     def play_wav(self, path: str, volume: float = 1.0):
         """播放本地 WAV 提示音: 解码 → 单声道 → 重采样到输出采样率 → 混入播放缓冲。
@@ -1025,10 +1330,15 @@ class AudioCodec:
                 x = np.linspace(0.0, 1.0, s.size)
                 s = np.interp(np.linspace(0.0, 1.0, n_out), x, s)
             pcm = np.clip(s * volume, -32768, 32767).astype(np.int16).tobytes()
-            with self._play_pcm_lock:
+            if self._native_out is not None:
                 if generation != self._pcm_generation:
                     return
-                self._append_local_pcm_locked(pcm)
+                self._write_native_pcm(pcm, is_speech=False, generation=generation)
+            else:
+                with self._play_pcm_lock:
+                    if generation != self._pcm_generation:
+                        return
+                    self._append_local_pcm_locked(pcm)
             print(f"[audio] 提示音已入队: {os.path.basename(path)} "
                   f"({len(pcm)//2/self.output_rate:.2f}s)")
         except Exception as e:
@@ -1058,6 +1368,10 @@ class AudioCodec:
                 raise ValueError('USB speaker output stream unavailable')
             if not self.is_playback_idle():
                 raise ValueError('Chat speaker busy')
+            if self._native_out is not None:
+                generation = self._pcm_generation
+                self._write_native_pcm(pcm, is_speech=False, generation=generation)
+                return generation
             with self._play_pcm_lock:
                 self._append_local_pcm_locked(pcm)
                 return self._pcm_generation
@@ -1083,6 +1397,9 @@ class AudioCodec:
         self._prebuf = None    # jitter buffer 状态一并复位 (打断立即静音)
         self._plc_stopped = True
         self._plc_count = AudioConfig.PLC_MAX_FRAMES
+        self._turn_starved = False
+        if self._native_out is not None:
+            self._native_out.set_opus_fed(False)
         cleared = 0
         while True:
             try:
@@ -1096,10 +1413,15 @@ class AudioCodec:
                 self._play_pcm_buf = b""
                 self._play_pcm_offset = 0
                 self._mouthless_ranges.clear()
+                if self._native_out is not None:
+                    # Zero-restart flush: C hardware buffer is only 40-60 ms, so
+                    # flushing the ring stops speech promptly without abort/start
+                    # or ALSA phase jumps that force DTLN-AEC to relock.
+                    self._native_out.flush(self._pcm_generation)
             if self.output_reset_observer is not None:
                 self.output_reset_observer()
-            # A software queue clear cannot remove 500 ms already queued in ALSA.
-            if self._audible_until > time.monotonic() and self.output_stream and self._running:
+            # PortAudio fallback: a software queue clear cannot remove 500 ms queued in ALSA.
+            if self._native_out is None and self._audible_until > time.monotonic() and self.output_stream and self._running:
                 try:
                     self.output_stream.abort()
                     time.sleep(0.03)
@@ -1117,6 +1439,8 @@ class AudioCodec:
         if reset_aec:
             with self._play_pcm_lock:
                 self._reference_generation += 1
+                if self._native_out is not None:
+                    self._native_out.reset_ref(self._reference_generation)
             self._far_pending.clear()
             self.aec.clear()
             self._output_phase_changed = False
@@ -1130,6 +1454,11 @@ class AudioCodec:
         """Wait for queued/decoding PCM and the last submitted DAC samples."""
         if not self.play_queue.empty() or self._prebuf is not None or self._decode_active:
             return False
+        if self._native_out is not None:
+            st = self._native_out.stats()
+            if st.queued_samples > 0:
+                return False
+            return time.monotonic_ns() >= int(st.audible_until_ns)
         with self._play_pcm_lock:
             return len(self._play_pcm_buf) == 0 and time.monotonic() >= self._audible_until
 
@@ -1165,14 +1494,35 @@ class AudioCodec:
                 print(f"[audio] TTS 播放欠载 {value:.0f}ms")
 
     def capture_status(self):
+        backend = getattr(self.aec, 'backend', None)
+        delay_ms = getattr(self.aec, 'estimated_delay_ms', None)
+        far_drops = int(self._native_out.stats().far_drops) if self._native_out is not None else self._far_queue_drops
+        if self._native_in is not None:
+            st = self._native_in.stats()
+            latency_ms = round(self._native_in.latency * 1000.0, 1)
+            queued_ms = round(int(st.queued_frames) * 1000.0 / max(1, self.input_rate), 1)
+            if queued_ms > self._capture_queue_peak_ms:
+                self._capture_queue_peak_ms = queued_ms
+            return dict(input_latency_ms=latency_ms,
+                        input_hw_rate=int(st.hw_rate),
+                        input_callbacks=int(st.callbacks),
+                        aec_enabled=bool(self.aec_enabled and self.aec.available),
+                        aec_backend=backend if isinstance(backend, str) else None,
+                        aec_delay_ms=delay_ms if isinstance(delay_ms, (int, float)) and not isinstance(delay_ms, bool) else None,
+                        aec_frames=self._aec_frames, aec_reference_resets=self._aec_reference_resets,
+                        capture_queue_ms=queued_ms,
+                        capture_queue_peak_ms=round(self._capture_queue_peak_ms, 1),
+                        capture_queue_drops=int(st.ring_drops), far_queue_drops=far_drops,
+                        max_input_callback_gap_ms=round(float(st.max_gap_ms), 1),
+                        max_input_callback_ms=round(float(st.max_work_ms), 3),
+                        max_capture_work_ms=round(self._max_capture_work_ms, 1),
+                        max_capture_age_ms=round(self._max_capture_age_ms, 1))
         try:
             latency_ms = round(self.input_stream.latency * 1000, 1) if self.input_stream else None
         except Exception:
             latency_ms = None
         with self._near_q_lock:
             queued = len(self._near_q)
-        backend = getattr(self.aec, 'backend', None)
-        delay_ms = getattr(self.aec, 'estimated_delay_ms', None)
         return dict(input_latency_ms=latency_ms, input_callbacks=self._input_callbacks,
                     aec_enabled=bool(self.aec_enabled and self.aec.available),
                     aec_backend=backend if isinstance(backend, str) else None,
@@ -1180,7 +1530,7 @@ class AudioCodec:
                     aec_frames=self._aec_frames, aec_reference_resets=self._aec_reference_resets,
                     capture_queue_ms=queued * self.frame_ms,
                     capture_queue_peak_ms=self._capture_queue_peak * self.frame_ms,
-                    capture_queue_drops=self._capture_queue_drops, far_queue_drops=self._far_queue_drops,
+                    capture_queue_drops=self._capture_queue_drops, far_queue_drops=far_drops,
                     max_input_callback_gap_ms=round(self._max_input_gap_ms, 1),
                     max_input_callback_ms=round(self._max_input_work_ms, 3),
                     max_capture_work_ms=round(self._max_capture_work_ms, 1),
@@ -1190,6 +1540,13 @@ class AudioCodec:
         """Elapsed ms since the last output callback while the output stream is running."""
         if not self._running or self.output_stream is None:
             return 0.0
+        if self._native_out is not None:
+            st = self._native_out.stats()
+            if st.last_cb_ns > 0:
+                return max(0.0, (time.monotonic_ns() - int(st.last_cb_ns)) / 1e6)
+            if self._output_started_at is None:
+                return 0.0
+            return max(0.0, (time.monotonic() - self._output_started_at) * 1000.0)
         ref = self._last_output_at if self._last_output_at is not None else self._output_started_at
         if ref is None:
             return 0.0
@@ -1203,9 +1560,15 @@ class AudioCodec:
         if stall_ms < self.output_stall_timeout_s * 1000.0:
             return
         self._output_stall_reported = True
-        pcm_ms = len(self._play_pcm_buf) * 1000 // max(1, 2 * self.output_rate)
+        if self._native_out is not None:
+            st = self._native_out.stats()
+            pcm_ms = int(st.queued_samples) * 1000 // max(1, self.output_rate)
+            callbacks = int(st.callbacks)
+        else:
+            pcm_ms = len(self._play_pcm_buf) * 1000 // max(1, 2 * self.output_rate)
+            callbacks = self._output_callbacks
         print(f"[audio] 输出流卡死 {stall_ms:.0f}ms "
-              f"(output_callbacks={self._output_callbacks}, pcm_buffer_ms={pcm_ms})",
+              f"(output_callbacks={callbacks}, pcm_buffer_ms={pcm_ms})",
               flush=True)
         cb = self.on_output_stall
         if callable(cb):
@@ -1215,13 +1578,34 @@ class AudioCodec:
                 print(f"[audio] 输出卡死恢复回调失败: {e}", flush=True)
 
     def playback_status(self):
+        if self._native_out is not None:
+            st = self._native_out.stats()
+            pcm_ms = int(st.queued_samples) * 1000.0 / max(1, self.output_rate)
+            latency_ms = round(self._native_out.latency * 1000.0, 1)
+            hw_delay_ms = round(int(st.hw_delay_frames) * 1000.0 / max(1, int(st.hw_rate)), 1) if st.hw_rate > 0 else None
+            tail_ms = max(0.0, (int(st.audible_until_ns) - time.monotonic_ns()) / 1e6) if st.audible_until_ns else 0.0
+            in_overruns = int(self._native_in.stats().overruns) if self._native_in is not None else self._input_overflows
+            return dict(audio_backend='native_alsa',
+                        prebuffer_ms=self.prebuffer_frames * self.frame_ms,
+                        output_latency_ms=latency_ms,
+                        output_hw_delay_ms=hw_delay_ms,
+                        output_hw_rate=int(st.hw_rate),
+                        pcm_buffer_ms=round(pcm_ms, 1),
+                        queued_audio_ms=self.play_queue.qsize() * self.frame_ms,
+                        output_underflows=int(st.underruns), input_overflows=in_overruns,
+                        pcm_starvations=int(st.pcm_starvations), output_callbacks=int(st.callbacks),
+                        output_stall_ms=round(self.output_stall_ms(), 1),
+                        output_stalled=bool(self._output_stall_reported),
+                        hardware_tail_ms=round(tail_ms, 1),
+                        max_callback_gap_ms=round(float(st.max_gap_ms), 1), **self.capture_status())
         with self._play_pcm_lock:
             pcm_ms = len(self._play_pcm_buf) * 1000 / (2 * self.output_rate)
         try:
             latency_ms = self.output_stream.latency * 1000 if self.output_stream else None
         except Exception:
             latency_ms = None
-        return dict(prebuffer_ms=self.prebuffer_frames * self.frame_ms,
+        return dict(audio_backend='portaudio',
+                    prebuffer_ms=self.prebuffer_frames * self.frame_ms,
                     output_latency_ms=latency_ms, pcm_buffer_ms=round(pcm_ms, 1),
                     queued_audio_ms=self.play_queue.qsize() * self.frame_ms,
                     output_underflows=self._output_underflows, input_overflows=self._input_overflows,
@@ -1278,6 +1662,7 @@ class AudioCodec:
                     gap_ms = (time.time() - self._underrun_start) * 1000
                     if gap_ms > 50:
                         self._pcm_starvations += 1
+                        self._turn_starved = True
                         self._stream_events.append(('starvation', gap_ms, None))
                     self._underrun_start = 0.0
             elif self._out_had_data and not self._underrun_start \
@@ -1306,6 +1691,18 @@ class AudioCodec:
 
     def _drain_far(self, through=None):
         """Worker-only: process reference through one captured near watermark."""
+        out = self._native_out
+        if out is not None:
+            if through is not None and through <= 0:
+                return
+            seq_arg = 0 if through is None else int(through)
+            while True:
+                pcm = out.drain_far(seq_arg)
+                if not pcm:
+                    return
+                self._dump("ref", pcm)
+                if self.aec.available:
+                    self._push_aec_reference(pcm)
         if through is None:
             through = self._far_seq
         while True:
@@ -1324,11 +1721,65 @@ class AudioCodec:
             if self.aec.available:
                 self._push_aec_reference(pcm)
 
+    def _sync_native_output_events(self):
+        out = self._native_out
+        if out is None:
+            return
+        st = out.stats()
+        underruns = int(st.underruns)
+        if underruns > self._last_native_underruns:
+            delta = underruns - self._last_native_underruns
+            self._last_native_underruns = underruns
+            self._output_underflows = underruns
+            now_wall = time.time()
+            if now_wall - self._status_log_ts >= 1.0:
+                self._status_log_ts = now_wall
+                print(f"[audio] 输出流异常: native ALSA underrun (+{delta}, total={underruns})", flush=True)
+        starv = int(st.pcm_starvations)
+        if starv > self._last_native_starvations:
+            self._last_native_starvations = starv
+            self._pcm_starvations = starv
+            self._turn_starved = True
+            print(f"[audio] TTS 播放欠载 {st.last_starvation_ms:.0f}ms", flush=True)
+
+    def _drain_native_mouth(self):
+        out = self._native_out
+        if out is None:
+            return
+        obs = self.output_observer
+        batch = bytearray()
+        batch_dac = None
+        expected_next = None
+        max_bytes = self.output_frame_size * 2
+        while True:
+            item = out.drain_mouth()
+            if item is None:
+                break
+            if obs is None:
+                continue
+            pcm, dac_s = item
+            dur_s = len(pcm) / float(2 * self.output_rate)
+            if (batch and (len(batch) + len(pcm) > max_bytes
+                           or (expected_next is not None and abs(dac_s - expected_next) > 0.05))):
+                obs(bytes(batch), self.output_rate, batch_dac)
+                batch.clear()
+                batch_dac = None
+            if batch_dac is None:
+                batch_dac = dac_s
+            batch.extend(pcm)
+            expected_next = dac_s + dur_s
+        if batch and obs is not None:
+            obs(bytes(batch), self.output_rate, batch_dac)
+
     def _play_loop(self):
         """解码线程: opus → PCM 填充回调缓冲 (不再阻塞 write 声卡)。
         取包超时 20ms: 队列空时及时进入 PLC 垫帧判定"""
         while self._running:
             self._drain_stream_events()
+            if self._native_out is not None:
+                self._sync_native_output_gain()
+                self._sync_native_output_events()
+                self._drain_native_mouth()
             self._check_output_stall()
             try:
                 generation, opus_data = self.play_queue.get(timeout=0.02)
@@ -1338,9 +1789,17 @@ class AudioCodec:
             self._decode_active = True
             try:
                 pcm = self.opus_decoder.decode(opus_data, self.output_frame_size)
-                with self._play_pcm_lock:
-                    if generation == self._opus_generation:
-                        self._play_pcm_buf += pcm
+                if self._native_out is not None:
+                    with self._play_pcm_lock:
+                        if generation != self._opus_generation:
+                            continue
+                        pcm_gen = self._pcm_generation
+                    self._write_native_pcm(pcm, is_speech=True, generation=pcm_gen,
+                                           opus_generation=generation)
+                else:
+                    with self._play_pcm_lock:
+                        if generation == self._opus_generation:
+                            self._play_pcm_buf += pcm
             except opuslib.OpusError as e:
                 print(f"[audio] 解码失败, 丢帧: {e}")
             finally:
@@ -1355,17 +1814,34 @@ class AudioCodec:
             return
         if self._plc_stopped or self._plc_count >= AudioConfig.PLC_MAX_FRAMES:
             return
-        with self._play_pcm_lock:
-            level = len(self._play_pcm_buf)
-        if level >= self.output_frame_size * 2 * 2:  # 水位 >= 2 帧 (120ms) 不垫
+        if self._native_out is not None:
+            level = int(self._native_out.stats().queued_samples) * 2
+            # Native ALSA drains in 20 ms periods: 60 ms (= 3 periods) still leaves
+            # plenty of headroom, whereas a 120 ms threshold falsely triggers PLC
+            # right after releasing a 2-frame (120 ms) prebuffer.
+            plc_threshold = self.output_frame_size * 2
+        else:
+            with self._play_pcm_lock:
+                level = len(self._play_pcm_buf)
+            plc_threshold = self.output_frame_size * 2 * 2  # 水位 >= 2 帧 (120ms) 不垫
+        if level >= plc_threshold:
             return
         try:
             generation = self._opus_generation
             pcm = self.opus_decoder.decode(b"", self.output_frame_size)
-            with self._play_pcm_lock:
-                if generation != self._opus_generation or self._plc_stopped:
-                    return
-                self._play_pcm_buf += pcm
+            if self._native_out is not None:
+                with self._play_pcm_lock:
+                    if generation != self._opus_generation or self._plc_stopped:
+                        return
+                    pcm_gen = self._pcm_generation
+                self._write_native_pcm(pcm, is_speech=True, generation=pcm_gen,
+                                       opus_generation=generation)
+            else:
+                with self._play_pcm_lock:
+                    if generation != self._opus_generation or self._plc_stopped:
+                        return
+                    self._play_pcm_buf += pcm
+            self._turn_starved = True
             if self._plc_count == 0:
                 print(f"[audio] PLC 垫帧 (队列空, 水位="
                       f"{level * 1000 // (2 * self.output_rate)}ms)")
@@ -1414,6 +1890,8 @@ class AudioCodec:
             self.frame_ms = frame_duration
             self.prebuffer_frames = (AudioConfig.PREBUFFER_FRAMES if self.prebuffer_ms is None else
                                      math.ceil(self.prebuffer_ms / self.frame_ms))
+            self._base_prebuffer_frames = self.prebuffer_frames
+            self._adaptive_prebuf_max = max(self._base_prebuffer_frames, math.ceil(360 / self.frame_ms))
             self.output_frame_size = int(self.output_rate * self.frame_ms / 1000)
             self.input_frame_size = int(self.input_rate * self.frame_ms / 1000)
             print(f"[audio] 帧时长更新为 {frame_duration}ms")
@@ -1421,16 +1899,43 @@ class AudioCodec:
     def _restart_output_stream(self):
         with self._lock:
             try:
-                if self.output_stream:
-                    self.output_stream.stop()
-                    self.output_stream.close()
-                self.output_stream = sd.RawOutputStream(
-                    device=self.output_device,
-                    samplerate=self.output_rate, channels=AudioConfig.CHANNELS,
-                    dtype="int16", blocksize=self.output_frame_size,
-                    latency=self.output_latency,
-                    callback=self._output_callback)
-                self.output_stream.start()
+                if self._native_out is not None:
+                    old_out = self._native_out
+                    if self._native_in is not None:
+                        self._native_in.set_linked_out(None)
+                    self._native_out = None
+                    self.output_stream = None
+                    old_out.close()
+                    new_out = self._open_native_output()
+                    if new_out is not None:
+                        if self._native_in is not None:
+                            new_out.set_track_far_drops(True)
+                            self._native_in.set_linked_out(new_out)
+                        self._native_out = new_out
+                        self.output_stream = new_out
+                        self._last_native_gain = None
+                        self._last_native_underruns = 0
+                        self._last_native_starvations = 0
+                        self._sync_native_output_gain()
+                    else:
+                        self.output_stream = sd.RawOutputStream(
+                            device=self.output_device,
+                            samplerate=self.output_rate, channels=AudioConfig.CHANNELS,
+                            dtype="int16", blocksize=self.output_frame_size,
+                            latency=self.output_latency,
+                            callback=self._output_callback)
+                        self.output_stream.start()
+                else:
+                    if self.output_stream:
+                        self.output_stream.stop()
+                        self.output_stream.close()
+                    self.output_stream = sd.RawOutputStream(
+                        device=self.output_device,
+                        samplerate=self.output_rate, channels=AudioConfig.CHANNELS,
+                        dtype="int16", blocksize=self.output_frame_size,
+                        latency=self.output_latency,
+                        callback=self._output_callback)
+                    self.output_stream.start()
                 self._last_output_at = None
                 self._output_started_at = time.monotonic()
                 self._output_stall_reported = False

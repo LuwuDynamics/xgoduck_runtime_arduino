@@ -276,6 +276,36 @@ class RollerStopTest(MotionFeedbackCase):
         with self.assertRaises(ValueError):
             access.cockpit_motion(owner, 6, 'drive', [0.,0.,0.], roller_release=True)
 
+    def test_smooth_release_decel_ramps_down_and_safety_or_reverse_zeros_immediately(self):
+        # Ramp up to full +0.40 over 40 frames (0.80 s at 0.50/s accel limit).
+        for _ in range(40):
+            self.c.command(twist=[.4, 0., 0.])
+            self.frame(())
+        self.assertAlmostEqual(self.c._roller_vx_cmd, 0.40, places=5)
+        # Releasing ramps smoothly at ROLLER_VX_DECEL_LIMIT (0.80/s -> 0.016/step) instead of snapping to 0.
+        self.assertTrue(self.release())
+        self.frame(())
+        self.assertAlmostEqual(self.c._roller_vx_cmd, 0.384, places=5)
+        self.assertAlmostEqual(self.c.policy.infer.call_args.args[4][0], 0.384, places=5)
+        for _ in range(24):
+            self.release()
+            self.frame(())
+        self.assertAlmostEqual(self.c._roller_vx_cmd, 0.0, places=5)
+        # Reverse command resets immediately without waiting for decel ramp.
+        for _ in range(20):
+            self.c.command(twist=[.4, 0., 0.])
+            self.frame(())
+        self.assertAlmostEqual(self.c._roller_vx_cmd, 0.20, places=5)
+        self.c.command(twist=[-.4, 0., 0.])
+        self.frame(())
+        self.assertAlmostEqual(self.c._roller_vx_cmd, -0.01, places=5)
+        # Protection / obstacle stop zeroes _roller_vx_cmd immediately.
+        self.c._roller_vx_cmd = 0.35
+        self.c._roller_glide_result = 'obstacle'
+        self.c.command(twist=[0., 0., 0.])
+        self.frame(())
+        self.assertEqual(self.c._roller_vx_cmd, 0.0)
+
 
 class StallRecoveryTest(MotionFeedbackCase):
     def test_sustained_overcurrent_unloads_directly_at_one_minute_without_default_pose_retreat(self):
@@ -531,12 +561,17 @@ class StallRecoveryTest(MotionFeedbackCase):
             self.assertAlmostEqual(seen_calls[-2][1][0], SITSTAND_STAND_SETTLE_ALPHAS[0], places=6)
             self.assertAlmostEqual(seen_calls[-2][1][1], SITSTAND_STAND_SETTLE_ALPHAS[1], places=6)
             self.assertAlmostEqual(seen_calls[-1][1], 1.0, places=6)
-            # Finish remaining stand frames up to 1.20 s, then verify bumpless _act_filt seed on walk handoff.
-            while self.c.sitstand_phase == 'stand':
+            # The 28-degree knee keeps stand active. Straighten it for a settled handoff.
+            self.assertEqual(self.c.sitstand_phase, 'stand')
+            self.angles = list(self.c.policy.default_deg)
+            for _ in range(30):
                 last_ss_filt = self.c.sitstand_policy._act_filt.copy()
                 with patch.object(self.c.walk_policy.session, 'run',
                                   return_value=[np.zeros((1, 14), dtype=np.float32)]):
                     self.frame(())
+                if self.c.sitstand_phase != 'stand':
+                    break
+            self.assertEqual(self.c.sitstand_phase, 'idle')
             # On the handoff step, walk_policy.prev_action was zeroed before run -> 0,
             # while _act_filt started from last_ss_filt and decayed by walk alphas (0.35 / 0.45) instead of snapping to 0!
             expected_leg = last_ss_filt[:5] * self.c.walk_policy.action_alpha

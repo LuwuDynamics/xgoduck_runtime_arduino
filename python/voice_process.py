@@ -4,10 +4,15 @@ import contextlib
 import os
 from pathlib import Path
 import signal
+import socket
 import subprocess
 import sys
 import threading
 import time
+from urllib.parse import urlparse
+
+# Bound GIL handoff latency between audio workers, wakeword, and asyncio IPC.
+sys.setswitchinterval(0.001)
 from binding_prompt import BINDING_SAMPLE_RATE, binding_pcm
 from voice_application import application_type
 from app_paths import DATA, PRIVATE, VENDOR, private_directory
@@ -45,6 +50,108 @@ class Runtime:
         self.audio_ready = False
         self.capture_channels = CaptureChannels()
         self.connection_sounds = ConnectionSounds(self.play_connection_sound)
+        self._wifi_cache = (0.0, None)
+        self._last_ping = None
+        self._last_ping_mono = 0.0
+        self._auto_ping_task = None
+        self._latency_fallback = None
+
+    def _read_wifi_rssi(self):
+        now = time.monotonic()
+        cached_at, cached = self._wifi_cache
+        if now - cached_at < 3.0:
+            return cached
+        info = None
+        try:
+            text = Path('/proc/net/wireless').read_text(encoding='utf-8', errors='ignore')
+            for line in text.splitlines()[2:]:
+                if ':' not in line:
+                    continue
+                iface, rest = line.split(':', 1)
+                cols = rest.split()
+                if len(cols) < 3:
+                    continue
+                raw_level = float(cols[2].rstrip('.'))
+                if raw_level > 0:
+                    raw_level -= 256.0
+                if -110.0 <= raw_level <= -10.0:
+                    rssi = int(round(raw_level))
+                    quality = 'good' if rssi >= -65 else ('fair' if rssi >= -77 else 'poor')
+                    info = {'iface': iface.strip(), 'rssi_dbm': rssi, 'quality': quality}
+                    break
+        except (OSError, ValueError):
+            info = None
+        self._wifi_cache = (now, info)
+        return info
+
+    def _cloud_ping_target(self):
+        proto = getattr(self.app, 'protocol', None)
+        ep = getattr(proto, 'mqtt_endpoint', None)
+        if isinstance(ep, tuple) and len(ep) == 2 and ep[0] and ep[1]:
+            return str(ep[0]), int(ep[1])
+        url = ota_url(self.config.get())
+        if url:
+            parsed = urlparse(url)
+            if parsed.hostname:
+                port = parsed.port or (443 if parsed.scheme == 'https' else 80)
+                return parsed.hostname, int(port)
+        return None
+
+    def ping_cloud(self):
+        target = self._cloud_ping_target()
+        at = time.strftime('%H:%M:%S')
+        at_ts = round(time.time(), 3)
+        if not target:
+            res = {'ok': False, 'error': 'Cloud endpoint not configured', 'at': at, 'at_ts': at_ts}
+            self._last_ping = res
+            return res
+        host, port = target
+        started = time.monotonic()
+        try:
+            with socket.create_connection((host, port), timeout=2.5):
+                rtt_ms = round(max(0.0, (time.monotonic() - started) * 1000.0), 1)
+            res = {'ok': True, 'rtt_ms': rtt_ms, 'host': host, 'port': port, 'at': at, 'at_ts': at_ts}
+        except OSError as exc:
+            res = {'ok': False, 'host': host, 'port': port, 'error': type(exc).__name__, 'at': at, 'at_ts': at_ts}
+        self._last_ping = res
+        self._last_ping_mono = time.monotonic()
+        return res
+
+    def _maybe_auto_ping(self, cloud_connected):
+        """Measure local -> voice server TCP RTT once on ready and refresh every 60s while idle."""
+        if not cloud_connected:
+            return
+        if getattr(self.app, 'state', None) not in ('idle', None):
+            return
+        if self._auto_ping_task is not None and not self._auto_ping_task.done():
+            return
+        target = self._cloud_ping_target()
+        if not target:
+            return
+        now = time.monotonic()
+        last = self._last_ping
+        target_changed = (
+            not isinstance(last, dict)
+            or last.get('host') != target[0]
+            or last.get('port') != target[1]
+        )
+        interval = 60.0 if (isinstance(last, dict) and last.get('ok')) else 15.0
+        if last is None or target_changed or (now - self._last_ping_mono) >= interval:
+            self._last_ping_mono = now
+            self._auto_ping_task = asyncio.create_task(asyncio.to_thread(self.ping_cloud))
+
+    def _get_latency_tracker(self):
+        tracker = getattr(self.app, 'latency', None)
+        if tracker is not None:
+            self._latency_fallback = tracker
+            return tracker
+        if self._latency_fallback is None:
+            try:
+                from voice_latency import VoiceLatencyTracker
+                self._latency_fallback = VoiceLatencyTracker()
+            except Exception:
+                return None
+        return self._latency_fallback
 
     def update(self, **values):
         with self.info_lock:
@@ -59,25 +166,40 @@ class Runtime:
         playback = playback_status() if callable(playback_status) else {}
         if not isinstance(playback, dict):
             playback = {}
+        cfg = self.config.get()
+        cloud_connected = bool(getattr(getattr(self.app, 'protocol', None), '_mqtt_connected', False))
+        region = (self.session_settings[0].get('cloud_region')
+                  if self.app is not None and self.session_settings else cfg.get('cloud_region'))
         with self.info_lock:
-            return dict(self.info, pid=os.getpid(), enabled=self.config.get()['enabled'],
-                        volume=self.config.get()['volume'], media_busy=bool(self.gate and self.gate.busy()),
-                        input_auto_gain=self.config.get().get('input_auto_gain'),
-                        input_gain_db=self.config.get()['input_gain_db'],
-                        output_gain_db=self.config.get()['output_gain_db'],
-                        aec_output_headroom_db=self.config.get()['aec_output_headroom_db'],
-                        tts_mouth_enabled=self.config.get()['tts_mouth_enabled'],
-                        tts_mouth=self.mouth.status(),
-                        duck_sound=dict(getattr(getattr(self.app, 'duck_sounds', None), 'last', {'state': 'idle'})),
-                        connection_sounds=self.connection_sounds.status(),
-                        audio_playback=playback,
-                        microphone=self.capture_channels.status(),
-                        wake_capture=dict(getattr(getattr(self.app, 'wakeword', None), '_capture_stats', {})),
-                        device_id=os.environ.get('DUCK_DEVICE_ID', ''), audio_ready=self.audio_ready,
-                        cloud_connected=bool(getattr(getattr(self.app, 'protocol', None), '_mqtt_connected', False)),
-                        session_cloud_region=(self.session_settings[0].get('cloud_region')
-                                              if self.app is not None and self.session_settings else None),
-                        onboarding=self.onboarding.snapshot())
+            info = dict(self.info)
+        media_busy = bool(self.gate and self.gate.busy())
+        tracker = self._get_latency_tracker()
+        latency = (tracker.snapshot(
+            enabled=cfg['enabled'], audio_ready=self.audio_ready,
+            cloud_connected=cloud_connected, region=region,
+            playback=playback, wifi=self._read_wifi_rssi(), ping=self._last_ping,
+            voice_state=('media' if media_busy else info.get('state')),
+            bound=info.get('bound'),
+        ) if tracker is not None else {})
+        return dict(info, pid=os.getpid(), enabled=cfg['enabled'],
+                    volume=cfg['volume'], media_busy=media_busy,
+                    input_auto_gain=cfg.get('input_auto_gain'),
+                    input_gain_db=cfg['input_gain_db'],
+                    output_gain_db=cfg['output_gain_db'],
+                    aec_output_headroom_db=cfg['aec_output_headroom_db'],
+                    tts_mouth_enabled=cfg['tts_mouth_enabled'],
+                    tts_mouth=self.mouth.status(),
+                    duck_sound=dict(getattr(getattr(self.app, 'duck_sounds', None), 'last', {'state': 'idle'})),
+                    connection_sounds=self.connection_sounds.status(),
+                    audio_playback=playback,
+                    latency=latency,
+                    microphone=self.capture_channels.status(),
+                    wake_capture=dict(getattr(getattr(self.app, 'wakeword', None), '_capture_stats', {})),
+                    device_id=os.environ.get('DUCK_DEVICE_ID', ''), audio_ready=self.audio_ready,
+                    cloud_connected=cloud_connected,
+                    session_cloud_region=(self.session_settings[0].get('cloud_region')
+                                          if self.app is not None and self.session_settings else None),
+                    onboarding=self.onboarding.snapshot())
 
     async def play_connection_sound(self, event, kind, gain):
         if self.gate is None or self.gate.busy() or self.stop.is_set():
@@ -141,6 +263,12 @@ class Runtime:
         except (OSError, ValueError):
             pass
 
+    def send_duck_call_mouth(self, points):
+        try:
+            return request(self.motion_port, self.token, '/duck-call-mouth', {'points': points}, timeout=.3)
+        except (OSError, ValueError):
+            return None
+
     def build_application(self, cards, cfg=None):
         cfg = self.config.get() if cfg is None else cfg
         capture_gain = CaptureGain(cfg['input_gain_db'])
@@ -166,7 +294,7 @@ class Runtime:
                 channels = min(2, max(capabilities['channels']))
             # This UAC webcam advertises 16 kHz, but produces USB capture errors
             # on the tested dual-mic unit. Acquire at its supported 48 kHz and
-            # let ALSA resample both channels before the product selects mono.
+            # resample both channels before the product selects mono.
             capture_rate = cfg['input_sample_rate']
             if (capture_rate is None and input_card['key'].startswith('usb:0c45:636b:')
                     and 48000 in capabilities.get('rates', [])):
@@ -182,11 +310,34 @@ class Runtime:
                 return choices[0]
             input_index, output_index = audio_index('duck_input', 'input'), audio_index('duck_output', 'output')
             self.volume.apply()
+            use_native = self._native_audio_enabled()
+            if use_native:
+                audio_cfg = dict(
+                    output_sample_rate=16000, input_device=input_index, output_device=output_index,
+                    input_channels=channels, input_latency=.32, output_latency=.5,
+                    prebuffer_ms=120, adaptive_prebuffer=True, aec_ref_delay_ms=100,
+                    native_input=dict(device=f"hw:{int(input_card['card'])},0",
+                                      hw_rate=capture_rate or 0, period_ms=20, buffer_ms=160),
+                    native_output=dict(device=f"hw:{int(output_card['card'])},0",
+                                       period_ms=20, buffer_ms=60),
+                )
+            else:
+                audio_cfg = dict(
+                    output_sample_rate=16000, input_device=input_index, output_device=output_index,
+                    input_channels=channels, input_latency=.32, output_latency=.5,
+                    prebuffer_ms=360, aec_ref_delay_ms=600,
+                )
             print(f'[capture] channels={channels} mode={cfg["input_channel_mode"]} '
-                  f'hardware_rate={capture_rate or "automatic"} app_rate=16000', flush=True)
+                  f'hardware_rate={capture_rate or "automatic"} app_rate=16000 '
+                  f'backend={"native_alsa" if use_native else "portaudio"}', flush=True)
         else:
             from no_audio import NoAudio
             audio_options['audio_factory'] = NoAudio
+            audio_cfg = dict(
+                output_sample_rate=16000, input_device=input_index, output_device=output_index,
+                input_channels=channels, input_latency=.32, output_latency=.5,
+                prebuffer_ms=360, aec_ref_delay_ms=600,
+            )
         from application import Application
         from duck_thing import DuckThing
         from voice_media import vision_type
@@ -200,8 +351,7 @@ class Runtime:
             audio_available=self.audio_ready, provisioned_mqtt=dict(self.onboarding.mqtt),
             provisioned_bound=self.onboarding.bound, **audio_options,
             send_wake_word_data=False, auto_start_chat=False, ambient_sound={'enabled': False},
-            audio=dict(output_sample_rate=16000, input_device=input_index, output_device=output_index,
-                       input_channels=channels, input_latency=.32, output_latency=.5, prebuffer_ms=360, aec_ref_delay_ms=600),
+            audio=audio_cfg,
             wakeword=dict(wakeword, interrupt_playback=True), wake_phrase=wake_phrase,
             input_transform=capture_gain.pcm,
             output_transform=aec_playback_transform(self.volume, cfg['aec_output_headroom_db'],
@@ -216,7 +366,22 @@ class Runtime:
             vision_factory=lambda device, client: USBVision(device, client, self.bench)))
         app.status_callback = lambda state, text: self.update(state=state, message=text, bound=app.bound)
         app._duck_session = session_id
+        if self._latency_fallback is not None:
+            app.latency = self._latency_fallback
+        else:
+            self._latency_fallback = getattr(app, 'latency', None)
         return app
+
+    @staticmethod
+    def _native_audio_enabled():
+        backend = os.environ.get('XIAOZHI_AUDIO_BACKEND', 'auto').strip().lower()
+        if backend in ('portaudio', 'sd', 'sounddevice'):
+            return False
+        try:
+            from libs.audio_io import alsa_available
+            return bool(alsa_available())
+        except Exception:
+            return False
 
     @staticmethod
     def _on_output_stall(stall_ms):
@@ -276,12 +441,18 @@ class Runtime:
     def dispatch(self, method, path, body):
         if method == 'GET' and path == '/status':
             return self.status()
+        if method == 'POST' and path == '/ping':
+            return self.ping_cloud()
         if method == 'POST' and path == '/config':
             return self.config.update(body)
         if method == 'POST' and path == '/region':
             if not isinstance(body, dict) or set(body) != {'cloud_region'}:
                 raise ValueError('Select cn or global.')
             return self.config.select_region(body['cloud_region'])
+        if method == 'POST' and path == '/camera-flip':
+            if not isinstance(body, dict) or not isinstance(body.get('flipped'), bool):
+                raise ValueError('camera flip must be true or false')
+            return self.bench.set_camera_flip(body['flipped'])
         if method == 'POST' and path == '/battery-warning':
             self.bench.play_battery_warning(reminder=body.get('reminder') is True)
             return {'ok': True}
@@ -304,7 +475,8 @@ class Runtime:
         self.loop = asyncio.get_running_loop()
         from voice_media import AudioGate, MediaBench, start_media
         self.gate = AudioGate(self)
-        self.bench = MediaBench(self.config, self.volume, self.gate)
+        self.bench = MediaBench(self.config, self.volume, self.gate,
+                                duck_call_mouth=self.send_duck_call_mouth)
         media, media_thread = start_media(self.bench, int(os.environ.get('DUCK_MEDIA_PORT', 9528)))
         ipc = JsonServer(int(os.environ.get('DUCK_VOICE_PORT', 9530)), self.token, self.dispatch)
         ipc.start()
@@ -319,12 +491,15 @@ class Runtime:
                     onboarding_task.result()
                     raise RuntimeError('Onboarding lifecycle stopped unexpectedly.')
                 settings = ({k: v for k, v in cfg.items()
-                             if k not in ('volume', 'voice_motion_enabled', 'remote_motion_enabled', 'enable_aec')},
+                             if k not in ('volume', 'voice_motion_enabled', 'remote_motion_enabled',
+                                          'enable_aec', 'camera_flip')},
                             self.onboarding.generation)
                 if settings != self.session_settings:
                     await self.stop_session()
                     self.session_settings = settings
                     self._applied_aec = cfg['enable_aec']
+                    self._last_ping = None
+                    self._last_ping_mono = 0.0
                     self.next_attempt = 0
                 elif (self.app is not None and not getattr(self.app, '_closing', False)
                       and cfg['enable_aec'] != self._applied_aec):
@@ -341,6 +516,7 @@ class Runtime:
                 cloud_ready = self.onboarding.ready_for(ota_url(cfg))
                 cloud_connected = bool(cloud_ready and self.app is not None and self.app.bound is True
                     and getattr(getattr(self.app, 'protocol', None), '_mqtt_connected', False))
+                self._maybe_auto_ping(cloud_connected)
                 if cfg['enabled']:
                     binding_required = setup['state'] == 'awaiting_binding' and setup.get('cached') is False
                     self.connection_sounds.poll(setup.get('wifi_connected'), cloud_connected,
@@ -372,6 +548,10 @@ class Runtime:
                 except asyncio.TimeoutError:
                     pass
         finally:
+            if self._auto_ping_task is not None and not self._auto_ping_task.done():
+                self._auto_ping_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await self._auto_ping_task
             await self.connection_sounds.close()
             await self.stop_session()
             await asyncio.to_thread(self.mouth.close)

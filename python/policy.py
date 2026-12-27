@@ -8,6 +8,7 @@ from rl_core import (HOME_DEG, ACTION_SCALE, ACTION_ALPHA, ACTION_ALPHA_HEAD,
                      OBS_DIM, ACTION_DIM, State, build_obs as make_obs,
                      action_to_deg as deg_from_action)
 PYTHON_DIR = Path(__file__).resolve().parent
+ACTION_ABS_LIMIT_RAD = 10.0  # ±573 deg safety rail against open-loop float32 runaway in shadow mode.
 
 def default_onnx() -> Optional[Path]:
     p = PYTHON_DIR / 'xgoduck_walk.onnx'
@@ -69,7 +70,10 @@ class Policy:
                     self.home_deg = np.rad2deg(home)
             self.session, self.in_name = sess, inp.name
             self._outputs = [out.name]
-            self.file = p.name
+            try:
+                self.file = p.resolve().relative_to(PYTHON_DIR).as_posix()
+            except ValueError:
+                self.file = p.name
             self._feed = {self.in_name: self._obs.reshape(1, OBS_DIM)}
             # Touch all graph arenas before the control loop so the first live
             # switch does not pay cold-session latency.
@@ -107,7 +111,9 @@ class Policy:
         self.build_obs(grav, gyro_rad, angles_deg, vels_deg, cmd, head)
         action = self.session.run(self._outputs, self._feed)[0].reshape(ACTION_DIM)
         if not np.isfinite(action).all():
+            self.reset_action_filter()
             raise ValueError('model output contains NaN or Inf')
+        action = np.clip(action, -ACTION_ABS_LIMIT_RAD, ACTION_ABS_LIMIT_RAD)
         self.prev_action[:] = action
         if action_alphas is None:
             action_alphas = self.action_alpha, self.action_alpha_head
@@ -118,6 +124,7 @@ class Policy:
                           (slice(9, 14), leg_alpha)):
             self._act_filt[sl] *= alpha
             self._act_filt[sl] += action[sl] * (1 - alpha)
+        np.clip(self._act_filt, -ACTION_ABS_LIMIT_RAD, ACTION_ABS_LIMIT_RAD, out=self._act_filt)
         return self._act_filt.copy()
 
     def set_action_alphas(self, *, leg=None, head=None):

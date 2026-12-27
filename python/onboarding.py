@@ -333,7 +333,9 @@ class Onboarding:
                 self.next_probe = now + 30
         self.ready = (bool(url) and not self.info['identity_mismatch'] and connected is not False
                       and self.bound is True and bool(self.mqtt.get('endpoint')))
-        desired = (not self.ready or bool(self.info['cloud_error'])) and not self.info['identity_mismatch']
+        # Keep BluFi available for rebinding even when chat is ready. Never
+        # advertise a host identity that differs from the one used by OTA.
+        desired = not self.info['identity_mismatch']
         if desired != self.last_advertise or now - self.last_advertise_at >= 5:
             try:
                 await self.hardware.advertise(desired)

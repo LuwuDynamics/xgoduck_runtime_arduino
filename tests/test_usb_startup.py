@@ -51,7 +51,14 @@ class USBStartupTest(unittest.TestCase):
                 raise error
             usb.status.return_value.update(host=enabled, mode=mode)
 
+        def reset(settle_s=0.5):
+            events.append('reset-host')
+            if error:
+                raise error
+            usb.status.return_value.update(host=True, mode='host')
+
         usb.set_host.side_effect = change
+        usb.reset_host.side_effect = reset
 
         def run(command, **_):
             events.append(command[1])
@@ -95,10 +102,40 @@ class USBStartupTest(unittest.TestCase):
         usb.set_host.assert_not_called()
         self.assertEqual(events, ['stop-monitor'])
 
-    def test_already_host_without_media_switches_directly_to_device(self):
+    def test_already_host_without_media_resets_host_before_falling_back_to_device(self):
         startup, _, events = self.exercise(host=True, adb='failed')
         self.assertEqual(startup.prepare(), 'Device (no USB audio or video detected)')
-        self.assertEqual(events, ['show', 'stop-monitor', 'stop', 'device', 'start'])
+        self.assertEqual(events, ['show', 'stop-monitor', 'stop', 'reset-host', 'device', 'start'])
+
+    def test_already_host_wedged_hub_recovers_after_host_reset(self):
+        # Reproduces warm-reboot bug: controller boots already in Host mode with active ADB
+        # and no devices enumerated until a device -> host bounce resets the hub/PHY.
+        startup, usb, events = self.exercise(host=True, adb='active')
+        cam = 'bus/usb/devices/1-1.1:1.0/bInterfaceClass'
+
+        def reset_and_enumerate(settle_s=0.5):
+            events.append('reset-host')
+            usb.status.return_value.update(host=True, mode='host')
+            self.sysfs_value(cam, '0e')
+
+        usb.reset_host.side_effect = reset_and_enumerate
+        self.assertEqual(startup.prepare(), 'Host (USB audio or video detected after host reset)')
+        self.assertTrue(usb.status()['host'])
+        self.assertEqual(events, ['show', 'stop-monitor', 'stop', 'host', 'reset-host', 'start'])
+
+    def test_already_host_quiet_adb_wedged_hub_recovers_after_host_reset(self):
+        startup, usb, events = self.exercise(host=True, adb='failed')
+        audio = 'bus/usb/devices/1-1.2:1.0/bInterfaceClass'
+
+        def reset_and_enumerate(settle_s=0.5):
+            events.append('reset-host')
+            usb.status.return_value.update(host=True, mode='host')
+            self.sysfs_value(audio, '01')
+
+        usb.reset_host.side_effect = reset_and_enumerate
+        self.assertEqual(startup.prepare(), 'Host (USB audio or video detected after host reset)')
+        self.assertTrue(usb.status()['host'])
+        self.assertEqual(events, ['show', 'stop-monitor', 'stop', 'reset-host', 'start'])
 
     def test_already_host_active_adb_is_quiesced_with_router_closed(self):
         startup, _, events = self.exercise(host=True)

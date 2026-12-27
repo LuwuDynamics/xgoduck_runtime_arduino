@@ -38,19 +38,21 @@
     "assets/music/send.wav": "RIG-Omni conversation cue, 300 ms with edge fades and 2× the PCM amplitude of the 0.2.34 cue. See provenance/audio-cues.json.",
     "assets/music/ding.wav": "RIG-Omni conversation cue, 300 ms with edge fades and 3× the PCM amplitude of the 0.2.34 cue. See provenance/audio-cues.json.",
     "libs/dtln_aec/__init__.py": "Zero-dependency pure-C ARMv8 NEON DTLN-AEC 128 engine (W8A8/HYBRID/W8A32/FP32), packed per-row INT8 weights and GCC-PHAT delay tracker.",
-    "libs/wake_neon/__init__.py": "Zero-dependency pure-C ARMv8 NEON wake-word engine (incremental 80 ms FFT mel + INT8 W8A8/W8A32 openWakeWord embedding CNN + xiaoya/hey_ducky classifier)."
+    "libs/wake_neon/__init__.py": "Zero-dependency pure-C ARMv8 NEON wake-word engine (incremental 80 ms FFT mel + INT8 W8A8/W8A32 openWakeWord embedding CNN + xiaoya/hey_ducky classifier).",
+    "libs/audio_io/__init__.py": "Native audio input and output for ARM64 Linux and macOS, with C source.",
+    "apps/voice_chat/voice_latency.py": "Voice capture, network and playback timing diagnostics."
   },
   "sha256_packaged": {
     "LICENSE": "ceb6e06c708f6ce983ea2be4adbb1b852ff29d807bd8980bc4bffc69b8a38186",
-    "apps/ai/wakeword_manager.py": "c9437a2ce949d8753dbc116a0abc0bbd42e6f5fb822b4089d9f468cb842dca00",
+    "apps/ai/wakeword_manager.py": "e2c3daf18c1e43b56ed7b4143b1923ee20f97b7656fec5d6b5cda7f746488c2f",
     "apps/voice_chat/ambient_sound.py": "e5c896a93ff6fb91766531963125dc59ef5bc29a7c1011d691806a82cfe469c6",
-    "apps/voice_chat/application.py": "417a23c6f03acd919b5c12d5a65ff8b605cc9c148558b2df6ca788abc33fe408",
-    "apps/voice_chat/audio_codec.py": "2085c16d96a59b4e93e4822ea41cda0446b36cd0f7837f67964e270985c1cca0",
+    "apps/voice_chat/application.py": "b0810f999946893c2d29f4e3a4ba1802b9dc03573fb7b22f653b8d50b73153dd",
+    "apps/voice_chat/audio_codec.py": "e602dcabf463c86013d23f41d1d4291b1977f7c98881270fa126a5fad2ed7def",
     "apps/voice_chat/iot/__init__.py": "2742573ca565f9ee2f3c87ac354bc71fbf5574ea3aa329508dd68a0e9cccc4e4",
     "apps/voice_chat/iot/robot_dog.py": "35580e390bef935a6f0b7b96a5f0a2515577cb9ebb3f43da22f119ca7dd7e1ed",
     "apps/voice_chat/iot/thing.py": "f2e8ab73d97ef8286b2bf0385495788bc05db5776b069f7bb45f68ecd0d66bc0",
     "apps/voice_chat/mcp_server.py": "1787d2c8d39046d72b906c8c4c54c741a1df64784624a18cb8b928f3cb94d9d2",
-    "apps/voice_chat/mqtt_udp_protocol.py": "52e381c78a5ee7e58e103b5ae99c88eba7060d8a1f8e7e49dcc693f8326eba34",
+    "apps/voice_chat/mqtt_udp_protocol.py": "1d8800762421a3d9a236d6ee9065f6a9bbb9f491c75b4cc614acbef24bf62581",
     "apps/voice_chat/ota.py": "042d3f9be170d10e61648472a01bb5d87ca0c835efd1fd32ce2558d77c5ea21b",
     "apps/voice_chat/sound_labels.csv": "7adeee160d8231e254d122cdb4948c3d89de4daeb6a99e1cdc0c7f2d56fbd116",
     "apps/voice_chat/vision.py": "a008ba08da4f4faf4b5719ddab3deee205ed5df4a88bab9c8b1ce3324ce3d5ae",
@@ -73,7 +75,12 @@
     "model/embedding_model.onnx": "70d164290c1d095d1d4ee149bc5e00543250a7316b59f31d056cff7bd3075c1f",
     "model/hi_luka_qwen.onnx": "62d697ef2699be8541e499c74894853f65b7d38f815b4beeb4931e5cb3ee8d40",
     "model/melspectrogram.onnx": "ba2b0e0f8b7b875369a2c89cb13360ff53bac436f2895cced9f479fa65eb176f",
-    "model/xiaolu_classmate.onnx": "948b05e7a0015479cba88b951e3bb6abe576be7470f743cd13fd716403702b58"
+    "model/xiaolu_classmate.onnx": "948b05e7a0015479cba88b951e3bb6abe576be7470f743cd13fd716403702b58",
+    "libs/audio_io/audio_io.c": "1a06fe669891dfe56d44d1549ecfa7912d966cc790ff790901a8de195274cf15",
+    "libs/audio_io/__init__.py": "0d35b55d3c4ab66c778d6692a1ae2c5094b01cc47109147ac425b580e0ff4fde",
+    "libs/audio_io/macos/arm64/libaudio_io.dylib": "c82f405c8fa5142b948b275f7a882a64cd6b90ec5cb08d2d3582ce8f7eb3d32e",
+    "libs/audio_io/linux/arm64/libaudio_io.so": "5d777b781a4b43d0390e7bbc7922aff4f6a269ad47658dfcc245e67f9c91dc7d",
+    "apps/voice_chat/voice_latency.py": "900e9e9dd7cf9e2fe4912ce766dffcbc3bb4d2cef6429ae87bdddce5918b1b4a"
   },
   "wakeword_input_reference": "https://github.com/dscripka/openWakeWord/blob/main/openwakeword/utils.py"
 }

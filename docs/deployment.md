@@ -10,7 +10,7 @@
 
 全量包包含参考系统缺少的依赖、ARM64 Docker 镜像、Python 环境、STM32 固件及上传工具。脚本会配置 2 Mbps Router、开机自启并启动 App。包传到板上后，安装可在局域网内完成。绑定账号和云端语音需要互联网。`.ard` 和源码 ZIP 导入后按 README 第 4 步配置并启动。
 
-全量包不会重刷系统。它固定安装到 `install.sh` 中的 `app_root`；换解压目录不会改变安装目标。0.3.7 的目标是 `/var/lib/arduino-app-cli/releases/xgoduck-ai-0-3-7-unoq`。已有目标目录只有在 `.xgoduck-full-install.sha256` 与当前包内 `.ard` 的 SHA-256 完全一致时才能复用。单独装过 `.ard` 没有该收据，同版本重新打包也会改变校验值。遇到冲突时保留已验证可用的安装；明确需要重装时，先保存应保留的数据、停止 App 和相关服务，再处理旧目录。不要伪造收据或覆盖原目录。[完整中英文安装说明](full-install.txt)
+全量包不会重刷系统。它固定安装到 `install.sh` 中的 `app_root`；换解压目录不会改变安装目标。0.3.11 的目标是 `/var/lib/arduino-app-cli/releases/xgoduck-ai-0-3-11-unoq`。已有目标目录只有在 `.xgoduck-full-install.sha256` 与当前包内 `.ard` 的 SHA-256 完全一致时才能复用。单独装过 `.ard` 没有该收据，同版本重新打包也会改变校验值。遇到冲突时保留已验证可用的安装；明确需要重装时，先保存应保留的数据、停止 App 和相关服务，再处理旧目录。不要伪造收据或覆盖原目录。[完整中英文安装说明](full-install.txt)
 
 ## 更新与回退
 
@@ -37,7 +37,7 @@ bash tools/prepare-full-debs.sh build/full/debs baselines/*.status
 python3 tools/package-ai-app.py --full-bundle build/full
 ```
 
-构建仓库随源码维护一份[必带包清单](../tools/full-bundle-packages.txt)，其中包括 `python3-dbus`、Router 使用的 `socat`、`v4l-utils` 和配套的 `libv4l2rds0t64`。准备脚本保留暂存目录中已选定的版本，从 Debian 下载缺少的包，按各个镜像的状态解析依赖，并重建 `debs/Packages`。最终打包命令检查清单、索引、每个 deb 的大小和 SHA-256，检查通过才写出 `dist/xgoduck-ai-unoq-full.zip` 和 `.sha256`，包内的 `SHA256SUMS` 也会重新生成。
+构建仓库随源码维护一份[必带包清单](../tools/full-bundle-packages.txt)，其中包括手柄使用的 `libsdl2-2.0-0`、`python3-dbus`、Router 使用的 `socat`、`v4l-utils` 和配套的 `libv4l2rds0t64`。准备脚本保留暂存目录中已选定的版本，从 Debian 下载缺少的包，按各个镜像的状态解析依赖，并重建 `debs/Packages`。最终打包命令检查清单、索引、每个 deb 的大小和 SHA-256，检查通过才写出 `dist/xgoduck-ai-unoq-full.zip` 和 `.sha256`，包内的 `SHA256SUMS` 也会重新生成。
 
 发布前，用每个目标系统的出厂包清单和全量包内的仓库分别验证离线安装依赖。
 

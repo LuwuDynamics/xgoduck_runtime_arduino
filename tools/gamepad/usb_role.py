@@ -129,3 +129,34 @@ class USBRole:
                     except (OSError, ValueError, subprocess.SubprocessError):
                         raise ValueError('USB Host failed and ADB could not be restored. Use Wi-Fi/SSH to recover.') from exc
                 raise ValueError('Unable to switch USB mode: ' + str(exc)) from exc
+
+    def _wait_mode(self, mode, timeout=2.0):
+        until = time.monotonic() + timeout
+        while time.monotonic() < until:
+            if self.status()['mode'] == mode:
+                return
+            time.sleep(.05)
+        raise ValueError('USB mode change did not complete. Check the USB connection.')
+
+    def reset_host(self, settle_s=0.5):
+        """Bounce a stuck Host controller through Device mode without starting ADB."""
+        with self.lock:
+            previous = self.status()['mode']
+            if previous not in ('host', 'device', 'otg'):
+                raise ValueError('USB role control is unavailable.')
+            try:
+                self.gadget.stop_for_host()
+                if previous != 'device':
+                    self.path.write_text('device\n')
+                    self._wait_mode('device')
+                if settle_s > 0:
+                    time.sleep(settle_s)
+                self.path.write_text('host\n')
+                self._wait_mode('host')
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                try:
+                    self.path.write_text('device\n')
+                    self.gadget.start_for_device()
+                except (OSError, ValueError, subprocess.SubprocessError):
+                    raise ValueError('USB Host failed and ADB could not be restored. Use Wi-Fi/SSH to recover.') from exc
+                raise ValueError('Unable to switch USB mode: ' + str(exc)) from exc

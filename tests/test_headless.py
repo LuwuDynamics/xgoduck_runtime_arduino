@@ -19,7 +19,8 @@ from voice_config import VoiceConfig
 from provisioning import (Session, Wifi, frame, crc, wifi_frames, split_nmcli, run_command, wifi_device_status,
     CTRL, DATA, SSID, PASSWORD, CONNECT, STATUS, SCAN, WIFI_STATE, WIFI_LIST, CUSTOM,
     FRAGMENT, CHECKSUM, REQUIRE_ACK, read_board_serial_number)
-from blufi import SetupManager, Peripheral, Advertisement, Notify, Write, UUID
+from blufi import (SetupManager, Peripheral, Advertisement, Notify, Write, DeviceName,
+                   MgmtAdvertisement, build_adv_data, parse_adv_features, UUID)
 from install_config import write_units
 from startup_ip_display import display_startup_ip
 
@@ -71,7 +72,7 @@ class LifecycleTest(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0)
         await self.onboard.step()
 
-    async def test_first_boot_wifi_then_bind_without_audio_keeps_advertising_until_bound(self):
+    async def test_first_boot_without_audio_keeps_advertising_after_binding(self):
         await self.tick()
         self.assertEqual(self.onboard.snapshot()['state'], 'awaiting_network')
         self.probe.assert_not_called()
@@ -86,9 +87,33 @@ class LifecycleTest(unittest.IsolatedAsyncioTestCase):
         self.probe.return_value = dict(bound=True, mqtt=MQTT)
         await self.tick()
         self.assertTrue(self.onboard.ready)
-        self.assertFalse(self.hardware.advertising)
+        await self.tick(31)  # Periodic binding confirmation must leave BluFi available.
+        self.assertEqual(self.onboard.snapshot()['state'], 'ready')
+        self.assertTrue(self.onboard.snapshot()['advertising'])
+        self.assertNotIn(False, self.hardware.calls)
         self.assertNotIn('test-only-secret', json.dumps(self.onboard.snapshot()))
         self.assertEqual((self.folder / 'binding.json').stat().st_mode & 0o777, 0o600)
+
+    async def test_bound_restart_reenables_blufi_and_keeps_it_on_across_rebinding(self):
+        self.hardware.connected = True
+        self.probe.return_value = dict(bound=True, mqtt=MQTT)
+        await self.tick()
+        self.hardware.advertising = False  # A previous App may have stopped advertising.
+        self.hardware.calls.clear()
+        self.onboard = Onboarding(self.config, self.hardware, self.probe, self.folder, clock=lambda: self.now)
+        await self.tick()
+        self.assertTrue(self.onboard.ready)
+        self.assertEqual(self.hardware.calls, [True])
+        self.probe.return_value = dict(bound=False, mqtt={})
+        await self.tick(31)
+        self.assertFalse(self.onboard.ready)
+        self.assertEqual(self.onboard.mqtt, {})
+        self.probe.return_value = dict(bound=True, mqtt=dict(MQTT, client_id='new-client'))
+        await self.tick()
+        self.assertTrue(self.onboard.ready)
+        self.assertEqual(self.onboard.mqtt['client_id'], 'new-client')
+        self.assertTrue(self.hardware.advertising)
+        self.assertNotIn(False, self.hardware.calls)
 
     async def test_ipv4_is_current_and_clears_on_disconnect(self):
         self.hardware.connected = True
@@ -302,7 +327,7 @@ class LifecycleTest(unittest.IsolatedAsyncioTestCase):
         self.hardware.device_id = IDENTITY
         await self.tick()
         self.assertTrue(self.onboard.ready)
-        self.assertFalse(self.hardware.advertising)
+        self.assertTrue(self.hardware.advertising)
 
     async def test_network_loss_cancels_an_inflight_probe_and_runtime_stop_cleans_up(self):
         self.hardware.connected = True
@@ -487,6 +512,30 @@ class WifiTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(run.call_args.kwargs['env']['LC_ALL'], 'C.UTF-8')
         self.assertEqual(run.call_args.kwargs['env']['LANG'], 'C.UTF-8')
 
+    def test_current_wifi_status_includes_valid_ipv4_and_ignores_link_local(self):
+        def fake_run(args, **kwargs):
+            if 'wifi' in args:
+                return Mock(stdout='*:小鸭实验:85\n')
+            if 'GENERAL.STATE,IP4.ADDRESS' in args:
+                return Mock(stdout='GENERAL.STATE:100 (connected)\nIP4.ADDRESS[1]:169.254.0.123/16\n'
+                                   'IP4.ADDRESS[2]:192.168.31.87/24\n')
+            return Mock(stdout='')
+
+        with patch('provisioning.subprocess.run', side_effect=fake_run):
+            self.assertEqual(
+                wifi_device_status(),
+                {'type': 'wifi', 'ssid': '小鸭实验', 'signal': 'strong', 'ip': '192.168.31.87'},
+            )
+
+    def test_current_wifi_status_returns_ip_even_when_wifi_list_fails(self):
+        def fake_run(args, **kwargs):
+            if 'wifi' in args:
+                raise OSError('nmcli wifi list failed')
+            return Mock(stdout='GENERAL.STATE:100 (connected)\nIP4.ADDRESS[1]:192.168.31.118/24\n')
+
+        with patch('provisioning.subprocess.run', side_effect=fake_run):
+            self.assertEqual(wifi_device_status(), {'type': 'wifi', 'ip': '192.168.31.118'})
+
     async def exercise_connection(self, success):
         active, candidate, calls = 'old-id', None, []
         async def run(args, **kwargs):
@@ -624,9 +673,75 @@ class HostConfigurationTest(unittest.IsolatedAsyncioTestCase):
             manager.request(True)
             await asyncio.sleep(.03)
             self.assertGreaterEqual(wifi.status.await_count, 2)
+            self.assertTrue(manager.snapshot()['advertising'])
+            polls = wifi.status.await_count
+            await asyncio.sleep(.08)
+            self.assertEqual(wifi.status.await_count, polls)
+            manager.peripheral.busy = True
+            manager.request(True)
+            async with asyncio.timeout(1):
+                while wifi.status.await_count < polls + 2:
+                    await asyncio.sleep(.01)
+            self.assertGreaterEqual(wifi.status.await_count, polls + 2)
+            self.assertEqual((manager.peripheral.started, manager.peripheral.stopped), (1, 0))
         finally:
             manager.closing = True
             await asyncio.wait_for(task, 1)
+
+    def test_blufi_device_name_characteristic_is_strictly_read_only(self):
+        from dbus_next import DBusError, Variant
+        from dbus_next.service import ServiceInterface
+        char = DeviceName('XGO-DuckABCD')
+        self.assertEqual(char.UUID, UUID.format('ff03'))
+        self.assertEqual(char.Flags, ['read'])
+        self.assertEqual(char.Value, b'XGO-DuckABCD')
+        self.assertEqual([(m.name, m.in_signature, m.out_signature) for m in ServiceInterface._get_methods(char)],
+                         [('ReadValue', 'a{sv}', 'ay')])
+        self.assertEqual(char.ReadValue.__wrapped__(char, {}), b'XGO-DuckABCD')
+        self.assertEqual(char.ReadValue.__wrapped__(char, {'offset': Variant('q', 4)}), b'DuckABCD')
+        with self.assertRaises(DBusError):
+            char.ReadValue.__wrapped__(char, {'offset': Variant('q', 99)})
+
+    def test_mgmt_adv_data_packs_service_uuid_and_complete_local_name_in_legacy_limit(self):
+        adv = build_adv_data('XGO-Duck8469')
+        self.assertLessEqual(len(adv), 28)  # Leaves 3 bytes for kernel-managed Flags (total <= 31B)
+        self.assertEqual(adv[:4], bytes([3, 0x03, 0xFF, 0xFF]))
+        self.assertEqual(adv[4:6], bytes([13, 0x09]))
+        self.assertEqual(adv[6:], b'XGO-Duck8469')
+
+        long_adv = build_adv_data('XGO-Duck-Super-Long-Name-Exceeding-Limit')
+        self.assertLessEqual(len(long_adv), 28)
+        self.assertEqual(long_adv[5], 0x08)  # Shortened Local Name when truncated
+
+        import struct
+        parsed = parse_adv_features(struct.pack('<IBBBB', 0x0F, 251, 251, 16, 2) + bytes([1, 5]))
+        self.assertEqual(parsed['max_instances'], 16)
+        self.assertEqual(parsed['instances'], [1, 5])
+
+        # Verify MgmtAdvertisement start/is_active/stop protocol sequence with a mocked MGMT command layer.
+        sent = []
+        mgmt = MgmtAdvertisement('XGO-Duck8469')
+        class DummySock:
+            def __init__(self): self.closed = False
+            def close(self): self.closed = True
+        dummy = DummySock()
+        mgmt._open_socket = lambda: dummy
+        def fake_cmd(opcode, payload=b''):
+            sent.append((opcode, payload))
+            if opcode == 0x003D:
+                active = bytes([1]) if mgmt.instance == 1 else b''
+                return 0, struct.pack('<IBBBB', 0x03, 251, 251, 16, len(active)) + active
+            return 0, b''
+        mgmt._cmd = fake_cmd
+        mgmt.start()
+        self.assertEqual(mgmt.instance, 1)
+        self.assertTrue(mgmt.is_active())
+        self.assertEqual([op for op, _ in sent], [0x003D, 0x0054, 0x0055, 0x003D])
+        self.assertIn(b'XGO-Duck8469', sent[2][1])
+        mgmt.stop()
+        self.assertEqual(sent[-1], (0x003F, b'\x01'))
+        self.assertTrue(dummy.closed)
+        self.assertFalse(mgmt.is_active())
 
 
 class BoardSerialTest(unittest.TestCase):
@@ -827,6 +942,148 @@ class CloudResponseTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(requests[0][1]['serial_number'], BOARD_SERIAL)
         for _, body in requests[1:]:
             self.assertNotIn('serial_number', body)
+
+
+class McpDeviceStatusIpTest(unittest.TestCase):
+    def _make_app(self, onboarding_snapshot, network_response=None, status_response=None):
+        from voice_application import application_type
+
+        class FakeBase:
+            def __init__(self, config):
+                self.config = config
+                self.audio = None
+
+            def mcp_get_device_status(self):
+                return {
+                    'audio_speaker': {'volume': self._get_volume()},
+                    'screen': {},
+                    'network': self._wifi_info(),
+                    'firmware_version': self._luwuos_version(),
+                }
+
+            def mcp_get_system_info(self):
+                return {'application': {}, 'board': {}}
+
+        runtime = Mock()
+        runtime.config.get.return_value = {'volume': 55, 'output_gain_db': 0}
+        runtime.onboarding.snapshot.return_value = onboarding_snapshot
+        app = application_type(FakeBase, runtime)({'audio_available': True})
+        app._luwuos_version = lambda: '0.3.10'
+
+        real_client = httpx.Client
+
+        def fake_client(*args, **kwargs):
+            def handler(request):
+                if request.url.path == '/network':
+                    if isinstance(network_response, Exception):
+                        raise network_response
+                    return httpx.Response(200, json=network_response)
+                if request.url.path == '/status':
+                    if isinstance(status_response, Exception):
+                        raise status_response
+                    return httpx.Response(200, json=status_response)
+                return httpx.Response(404)
+            return real_client(transport=httpx.MockTransport(handler), base_url='http://gamepad')
+
+        return app, fake_client
+
+    def test_mcp_device_status_uses_ip_from_network_endpoint(self):
+        app, fake_client = self._make_app(
+            {'wifi_connected': True, 'ipv4': '192.168.31.99'},
+            network_response={'type': 'wifi', 'ssid': 'Office', 'signal': 'strong', 'ip': '192.168.31.87'},
+            status_response={'provisioning': {'network': {'connected': True, 'ipv4': '192.168.31.99'}}},
+        )
+        with patch('voice_application.httpx.Client', side_effect=fake_client), \
+             patch.dict(os.environ, {'DUCK_DEVICE_ID': IDENTITY}):
+            status = app.mcp_get_device_status()
+            sys_info = app.mcp_get_system_info()
+        self.assertEqual(status['network'], {'type': 'wifi', 'ssid': 'Office', 'signal': 'strong', 'ip': '192.168.31.87'})
+        self.assertEqual(sys_info['board']['ip'], '192.168.31.87')
+
+    def test_mcp_device_status_falls_back_to_onboarding_ipv4_for_legacy_host_support(self):
+        app, fake_client = self._make_app(
+            {'wifi_connected': True, 'ipv4': '192.168.31.115'},
+            network_response={'type': 'wifi', 'ssid': 'Office', 'signal': 'medium'},
+            status_response=httpx.ConnectError('should not query /status when onboarding has ipv4'),
+        )
+        with patch('voice_application.httpx.Client', side_effect=fake_client), \
+             patch.dict(os.environ, {'DUCK_DEVICE_ID': IDENTITY}):
+            status = app.mcp_get_device_status()
+        self.assertEqual(status['network'], {'type': 'wifi', 'ssid': 'Office', 'signal': 'medium', 'ip': '192.168.31.115'})
+
+    def test_mcp_device_status_falls_back_to_host_status_when_onboarding_has_no_ip(self):
+        app, fake_client = self._make_app(
+            {'wifi_connected': None, 'ipv4': None},
+            network_response={'type': 'wifi', 'ssid': 'Office', 'signal': 'strong'},
+            status_response={'provisioning': {'network': {'connected': True, 'ipv4': '192.168.31.219'}}},
+        )
+        with patch('voice_application.httpx.Client', side_effect=fake_client), \
+             patch.dict(os.environ, {'DUCK_DEVICE_ID': IDENTITY}):
+            status = app.mcp_get_device_status()
+        self.assertEqual(status['network'], {'type': 'wifi', 'ssid': 'Office', 'signal': 'strong', 'ip': '192.168.31.219'})
+
+    def test_mcp_device_status_omits_invalid_or_disconnected_ip(self):
+        app, fake_client = self._make_app(
+            {'wifi_connected': False, 'ipv4': '192.168.31.87'},
+            network_response={'type': 'wifi', 'ip': '169.254.1.10'},
+            status_response={'provisioning': {'network': {'connected': False, 'ipv4': '192.168.31.87'}}},
+        )
+        with patch('voice_application.httpx.Client', side_effect=fake_client), \
+             patch.dict(os.environ, {'DUCK_DEVICE_ID': IDENTITY}):
+            status = app.mcp_get_device_status()
+            sys_info = app.mcp_get_system_info()
+        self.assertEqual(status['network'], {'type': 'wifi'})
+        self.assertNotIn('ip', sys_info['board'])
+        self.assertNotIn('battery', status)
+
+    def test_mcp_device_status_reports_battery_level_and_voltage(self):
+        _, fake_client = self._make_app(
+            {'wifi_connected': True, 'ipv4': '192.168.31.87'},
+            network_response={'type': 'wifi', 'ssid': 'Office', 'signal': 'strong', 'ip': '192.168.31.87'},
+        )
+        from voice_application import application_type
+
+        class FakeBase:
+            def __init__(self, config):
+                self.config = config
+                self.audio = None
+
+            def mcp_get_device_status(self):
+                return {'audio_speaker': {'volume': 55}, 'screen': {}, 'network': self._wifi_info(), 'firmware_version': '0.3.10'}
+
+        runtime = Mock(motion_port=9531, token='tok')
+        runtime.config.get.return_value = {'volume': 55, 'output_gain_db': 0}
+        runtime.onboarding.snapshot.return_value = {'wifi_connected': True, 'ipv4': '192.168.31.87'}
+        app2 = application_type(FakeBase, runtime)({'audio_available': True})
+        with patch('voice_application.httpx.Client', side_effect=fake_client):
+            with patch('voice_application.local_ipc_request', return_value={
+                'motion': {'voltage_v': 7.4, 'battery': {'voltage_v': 7.5, 'low': False}},
+            }) as ipc_req:
+                status = app2.mcp_get_device_status()
+            ipc_req.assert_called_once_with(9531, 'tok', '/state', timeout=1.0)
+            self.assertEqual(status['battery'], {'level': 50, 'charging': False, 'voltage_v': 7.5, 'low': False})
+
+            # Fallback to motion.voltage_v when diagnostics battery.voltage_v is absent, and clamp >= 8.4V to 100%.
+            with patch('voice_application.local_ipc_request', return_value={
+                'motion': {'voltage_v': 8.45, 'battery': {'voltage_v': None, 'low': False}},
+            }):
+                status_full = app2.mcp_get_device_status()
+            self.assertEqual(status_full['battery'], {'level': 100, 'charging': False, 'voltage_v': 8.45, 'low': False})
+
+            # Low voltage clamps to 0% and preserves low flag.
+            with patch('voice_application.local_ipc_request', return_value={
+                'motion': {'voltage_v': 6.5, 'battery': {'voltage_v': 6.5, 'low': True}},
+            }):
+                status_low = app2.mcp_get_device_status()
+            self.assertEqual(status_low['battery'], {'level': 0, 'charging': False, 'voltage_v': 6.5, 'low': True})
+
+            # Missing voltage or IPC error omits battery cleanly.
+            with patch('voice_application.local_ipc_request', return_value={
+                'motion': {'voltage_v': None, 'battery': {'voltage_v': None, 'low': False}},
+            }):
+                self.assertNotIn('battery', app2.mcp_get_device_status())
+            with patch('voice_application.local_ipc_request', side_effect=OSError('motion ipc down')):
+                self.assertNotIn('battery', app2.mcp_get_device_status())
 
 
 if __name__ == '__main__':

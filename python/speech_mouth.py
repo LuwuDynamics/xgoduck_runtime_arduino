@@ -2,6 +2,7 @@
 import array
 from collections import deque
 import math
+import sys
 import threading
 import time
 from motion_feedback import MOUTH_ID, feedback_ready, feedback_problem
@@ -16,6 +17,61 @@ WINDOWS_MS = (25, 120, 300)
 ONSET_GAIN = .7
 MEDIUM_GAIN = .35
 MOUTH_ADVANCE_S = .100
+DUCK_CALL_OPEN_DEGREES = 24.
+DUCK_CALL_MAX_SPEED_DPS = 450.
+DUCK_CALL_ATTACK_S = .012
+DUCK_CALL_RELEASE_S = .045
+DUCK_CALL_MAX_DURATION_S = 3.
+DUCK_CALL_MAX_POINTS = 200
+
+
+def duck_call_mouth_points(pcm, rate):
+    """Build 50 Hz relative [offset_s, deg] jaw targets from local duck-call PCM."""
+    if not isinstance(rate, int) or isinstance(rate, bool) or rate < 200:
+        raise ValueError('invalid mouth PCM sample rate')
+    if not isinstance(pcm, (bytes, bytearray, memoryview)) or len(pcm) % 2:
+        raise ValueError('invalid mouth PCM bytes')
+    samples = array.array('h')
+    samples.frombytes(pcm)
+    if sys.byteorder != 'little':
+        samples.byteswap()
+    step = max(1, rate // OUTPUT_HZ)
+    rmss = []
+    for i in range(0, len(samples), step):
+        seg = samples[i:i + step]
+        n = len(seg)
+        if not n:
+            continue
+        total = sum(seg)
+        power = sum(v * v for v in seg)
+        variance = max(0., power / n - (total / n) ** 2)
+        rmss.append(math.sqrt(variance) / 32768.)
+    peak = max(rmss, default=0.)
+    if peak < .006:
+        return []
+    sound_frames = len(rmss)
+    rmss.extend([0.] * 12)
+    angle = MIN_DEGREES
+    dt = 1. / OUTPUT_HZ
+    limit = DUCK_CALL_MAX_SPEED_DPS * dt
+    points = []
+    for idx, rms in enumerate(rmss):
+        offset = round(idx * dt, 3)
+        if offset > DUCK_CALL_MAX_DURATION_S or len(points) >= DUCK_CALL_MAX_POINTS:
+            break
+        norm = rms / peak
+        voice = max(0., min(1., (norm - .08) / .20))
+        level = voice * math.sqrt(norm)
+        target = MIN_DEGREES + (DUCK_CALL_OPEN_DEGREES - MIN_DEGREES) * level
+        alpha = 1. - math.exp(-dt / (DUCK_CALL_ATTACK_S if target > angle else DUCK_CALL_RELEASE_S))
+        change = max(-limit, min(limit, (target - angle) * alpha))
+        angle = max(MIN_DEGREES, min(MAX_DEGREES, angle + change))
+        if target == MIN_DEGREES and angle - MIN_DEGREES < .5:
+            angle = MIN_DEGREES
+        points.append([offset, round(angle, 3)])
+        if idx >= sound_frames and angle == MIN_DEGREES:
+            break
+    return points
 
 
 class MouthEnvelope:
@@ -191,14 +247,19 @@ class SpeechMouthPublisher:
                 self.envelope = MouthEnvelope()
                 self.analysis_context = context
             self.analysis_until = until
-            points.extend([audible_at + offset - MOUTH_ADVANCE_S, angle]
-                          for offset, angle in self.envelope.analyse(pcm, rate))
+            for offset, angle in self.envelope.analyse(pcm, rate):
+                audible = audible_at + offset
+                points.append((audible, audible - MOUTH_ADVANCE_S, angle))
         # Only the scheduled portion still ahead of actual playback is useful.
+        # On low-latency native ALSA streams (<100 ms DAC lead), clamp the
+        # advance-shifted timestamp to now so upcoming speech still animates.
         for offset in range(0, len(points), 8):
             if context != self.context:
                 break
             now = self.clock()
-            fresh = [p for p in points[offset:offset + 8] if p[0] >= now]
+            fresh = [[min(audible, max(now + .02, sched)), angle]
+                     for audible, sched, angle in points[offset:offset + 8]
+                     if audible > now and sched >= now - MOUTH_ADVANCE_S]
             if fresh:
                 self._publish(context, fresh)
 
@@ -233,11 +294,12 @@ class SpeechMouthMotion:
     """Uses the existing enabled mouth target without arming or taking the body."""
     def __init__(self, controller, link_ready, clock=time.monotonic):
         self.controller, self.link_ready, self.clock = controller, link_ready, clock
-        self.pending = deque(maxlen=64)
+        self.pending = deque(maxlen=256)
         self.session = None
         self.utterance = self.sequence = self.blocked = 0
         self.baseline = self.applied = None
         self.deadline = 0.
+        self.source = 'idle'
         self.reason = 'idle'
 
     def _release(self, restore=True):
@@ -248,17 +310,41 @@ class SpeechMouthMotion:
         self.baseline = self.applied = None
         self.pending.clear()
         self.deadline = 0.
+        self.source = 'idle'
 
     def override(self, reason='manual mouth control', *, restore=True):
+        was_duck_call = self.source == 'duck_call'
         self._release(restore)
-        self.blocked = self.utterance
+        if not was_duck_call:
+            self.blocked = self.utterance
         self.reason = reason
+
+    def reset_voice(self):
+        if self.source != 'duck_call':
+            self._release()
+            self.reason = 'voice session ended'
+        self.session = None
+        self.utterance = self.sequence = self.blocked = 0
 
     def reset(self):
         self._release()
         self.session = None
         self.utterance = self.sequence = self.blocked = 0
         self.reason = 'voice session ended'
+
+    def _can_animate(self, status):
+        c = self.controller
+        if (c.mode not in ('policy', 'hold') or status.get('enabled') is not True
+                or status.get('fault_hold')
+                or not feedback_ready(status, (MOUTH_ID,)) or not self.link_ready(status)
+                or c.pick_active or bool(c.roulade_until)
+                or bool(getattr(c, 'headstand_active', False))
+                or (status.get('action_preparation') or {}).get('active')
+                or any((status.get(name) or {}).get('active')
+                       for name in ('sitstand', 'left_kick', 'right_kick', 'headstand'))
+                or (status.get('recovery') or {}).get('phase') != 'walk'):
+            return False, feedback_problem(status, (MOUTH_ID,)) or 'body unavailable or special action owns mouth'
+        return True, ''
 
     def submit(self, session, utterance, sequence, points):
         now = self.clock()
@@ -279,7 +365,7 @@ class SpeechMouthMotion:
                 raise ValueError('speech mouth points out of order')
             checked.append((at, degrees))
         if session != self.session:
-            self.reset()
+            self.reset_voice()
             self.session = session
         if sequence <= self.sequence or utterance < self.utterance:
             raise ValueError('speech mouth request retired')
@@ -288,28 +374,64 @@ class SpeechMouthMotion:
             self._release()
             self.utterance = utterance
         if not points:
-            self.override('playback stopped')
+            if self.source != 'duck_call':
+                self.override('playback stopped')
         elif utterance > self.blocked:
+            if self.source == 'duck_call':
+                self._release()
             for point in checked:
-                if point[0] >= now and (not self.pending or point[0] >= self.pending[-1][0]):
+                if point[0] >= now - .15 and (not self.pending or point[0] >= self.pending[-1][0]):
                     self.pending.append(point)
             if self.pending:
-                self.deadline = self.pending[-1][0] + .18
+                self.source = 'speech'
+                self.deadline = max(now, self.pending[-1][0]) + .18
                 self.reason = 'scheduled'
         return dict(ok=not points or utterance > self.blocked, **self.status())
+
+    def submit_duck_call(self, points, status=None):
+        if not isinstance(points, list) or len(points) > DUCK_CALL_MAX_POINTS:
+            raise ValueError('invalid duck call mouth points')
+        checked = []
+        for point in points:
+            if not isinstance(point, (list, tuple)) or len(point) != 2:
+                raise ValueError('invalid duck call mouth point')
+            offset, degrees = point
+            if (any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v)
+                    for v in point)
+                    or not 0. <= offset <= DUCK_CALL_MAX_DURATION_S
+                    or not MIN_DEGREES <= degrees <= MAX_DEGREES):
+                raise ValueError('duck call mouth point out of bounds')
+            if checked and offset < checked[-1][0]:
+                raise ValueError('duck call mouth points out of order')
+            checked.append((float(offset), float(degrees)))
+        if not checked:
+            if self.source == 'duck_call':
+                self.override('duck call stopped')
+            return dict(ok=True, **self.status())
+        if status is not None:
+            ok, problem = self._can_animate(status)
+            if not ok:
+                if self.source == 'duck_call':
+                    self.override(problem)
+                return dict(ok=False, **self.status())
+        now = self.clock()
+        self._release()
+        self.source = 'duck_call'
+        for offset, degrees in checked:
+            self.pending.append((now + offset, degrees))
+        self.deadline = max(now, self.pending[-1][0]) + .18
+        self.reason = 'scheduled'
+        if status is not None:
+            self.tick(status)
+        return dict(ok=True, **self.status())
 
     def tick(self, status):
         if not self.deadline:
             return
         c, now = self.controller, self.clock()
-        if (c.mode not in ('policy', 'hold') or status.get('enabled') is not True
-                or status.get('fault_hold')
-                or not feedback_ready(status, (MOUTH_ID,)) or not self.link_ready(status)
-                or c.pick_active or bool(c.roulade_until)
-                or (status.get('action_preparation') or {}).get('active')
-                or any((status.get(name) or {}).get('active') for name in ('sitstand', 'left_kick', 'right_kick'))
-                or (status.get('recovery') or {}).get('phase') != 'walk'):
-            self.override(feedback_problem(status, (MOUTH_ID,)) or 'body unavailable or special action owns mouth')
+        ok, problem = self._can_animate(status)
+        if not ok:
+            self.override(problem)
             return
         if now >= self.deadline:
             self._release()
@@ -322,7 +444,7 @@ class SpeechMouthMotion:
             if self.baseline is None or c.mouth != self.applied:
                 self.baseline = c.mouth
             c.mouth = self.applied = target
-            self.reason = 'speaking'
+            self.reason = 'duck_call' if self.source == 'duck_call' else 'speaking'
 
     def status(self):
         return dict(active=self.applied is not None, degrees=self.applied or 0.,

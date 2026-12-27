@@ -1,5 +1,7 @@
 """Run with firmware FastAPI/httpx dependencies; no Bluetooth or motors touched."""
+import asyncio
 import threading
+import time
 import tempfile
 from pathlib import Path
 import sys
@@ -55,6 +57,30 @@ class GamepadAPITest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(r.status_code,400)
         self.controller.set_mode.assert_not_called()
         self.assertFalse(self.control.enabled)
+
+    async def test_worker_auto_enables_without_webpage_and_respects_explicit_stop(self):
+        self.controller.mode, self.controller.generation = 'shadow', 0
+        self.controller.feedback, self.controller.arm_pending = Mock(enabled=False), False
+        def snapshot():
+            return {'input': dict(connected=True, auto_enable=True, id='paired',
+                                  stamp=time.monotonic(), buttons={'start':False},
+                                  axes=dict(lx=0., ly=0., rx=0., ry=0.))}
+        self.worker.get.return_value.json.side_effect = snapshot
+        for _ in range(50):
+            if self.control.enabled:
+                break
+            await asyncio.sleep(.04)
+        self.assertTrue(self.control.enabled)
+        self.assertEqual(self.controller.input_source, 'gamepad')
+        self.controller.set_mode.assert_not_called()
+        self.worker.post.assert_not_called()
+        r = await self.client.post('/api/gamepad/control',json={'enabled':False},
+                                   headers={'X-Duck-Gamepad':'1'})
+        self.assertEqual(r.status_code, 200)
+        await asyncio.sleep(.75)
+        self.assertFalse(self.control.enabled)
+        self.assertEqual(self.controller.input_source, 'web')
+        self.controller.set_mode.assert_called_once_with('off')
 
     async def test_usb_switch_requires_origin_header_and_does_not_command_motors(self):
         for headers in ({},{'X-Duck-Gamepad':'1','Origin':'http://other'}):

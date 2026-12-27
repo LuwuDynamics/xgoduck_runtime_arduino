@@ -141,23 +141,30 @@ public:
         return out;
     }
 
-    // Writes the whole message, blocking until the session is established and
-    // the peer has room for it. Always returns size: if the session is reset
-    // while writing, the rest of the message is dropped (see lastWriteSession).
+    // The caller can be the very thread that must run check_session() to
+    // acknowledge a reset. Only wait for the handshake/window of the already
+    // acknowledged session. RPClite retries short writes, so consume a stale
+    // message in full and report its old generation through lastWriteSession().
     size_t write(const uint8_t* data, size_t size) override {
         k_mutex_lock(&mutex, K_FOREVER);
-        while (!ready()) {
-            k_condvar_wait(&cond, &mutex, K_FOREVER);
-        }
-        const uint32_t session = atomic_get(&resets);
-        write_session = session;
+        const uint32_t generation = acked_resets;
+        write_session = generation;
+        uint32_t progress = k_uptime_get_32();
         size_t done = 0;
-        while (done < size && atomic_get(&resets) == session) {
-            if (link.state() != seriallink::State::Established) break;
+        while (done < size && session() == generation) {
+            if (link.state() == seriallink::State::Closed) break;
+            // Link::write returns zero while connecting or flow-controlled.
             const size_t n = link.write(data + done, size - done);
             if (n > 0) {
                 done += n;
-                link.poll(k_uptime_get_32()); // send now, do not wait for the thread
+                progress = k_uptime_get_32();
+                link.poll(progress);
+            } else if (k_uptime_get_32() - progress >= seriallink::Timing{}.linkTimeoutMs) {
+                // A live peer can indefinitely advertise a zero window. A
+                // partial RPC must never be followed by another in this stream.
+                // The seriallink thread starts the next session on Closed.
+                link.close();
+                break;
             } else {
                 k_condvar_wait(&cond, &mutex, K_MSEC(10));
             }
@@ -197,7 +204,7 @@ private:
 
     // Must be called with the mutex held.
     bool ready() const {
-        return link.state() == seriallink::State::Established && acked_resets == atomic_get(&resets);
+        return link.state() == seriallink::State::Established && acked_resets == session();
     }
 
     static void output(void* ctx, const uint8_t* data, size_t len) {

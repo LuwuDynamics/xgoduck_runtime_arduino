@@ -33,6 +33,7 @@ MAX_UPLOAD = 12 * 1024 * 1024
 CAMERA_PREVIEW_FPS = 15
 CAMERA_CAPTURE_FPS = 15
 CAMERA_PREVIEW_JPEG_QUALITY = 60
+CAMERA_FLIP_JPEG_QUALITY = 85
 CAMERA_PREVIEW_REENCODE_MIN_BYTES = 32 * 1024
 CAMERA_LIGHT_RUNNING_CACHE_S = 60.0
 CAMERA_LIGHT_IDLE_CACHE_S = 5.0
@@ -89,8 +90,13 @@ class Bench:
         self.frame_times = deque(maxlen=90)
         self.camera = None
         self.jpeg = None
+        self._camera_flip = False
         self._preview_seq = 0
+        self._preview_flip = False
         self._preview_jpeg = None
+        self._oriented_seq = 0
+        self._oriented_flip = False
+        self._oriented_jpeg = None
         self._stream_semaphore = threading.Semaphore(MAX_CAMERA_STREAMS)
         self.frames = 0
         self.last_frame = 0
@@ -256,6 +262,8 @@ class Bench:
             self.jpeg = None
             self._preview_seq = 0
             self._preview_jpeg = None
+            self._oriented_seq = 0
+            self._oriented_jpeg = None
             self.frames = 0
             self.frame_times.clear()
             self.last_frame = time.monotonic()
@@ -339,31 +347,90 @@ class Bench:
                     self.jpeg = None
                     self._preview_seq = 0
                     self._preview_jpeg = None
+                    self._oriented_seq = 0
+                    self._oriented_jpeg = None
                     self.frame_ready.notify_all()
             proc.stdout.close()
             log.close()
 
-    def preview_jpeg(self, raw, seq):
-        if not raw or Image is None or len(raw) <= CAMERA_PREVIEW_REENCODE_MIN_BYTES:
+    def camera_flipped(self):
+        return bool(getattr(self, '_camera_flip', False))
+
+    def set_camera_flip(self, enabled):
+        if not isinstance(enabled, bool):
+            raise ValueError('camera flip must be true or false')
+        with self.frame_ready:
+            self._camera_flip = enabled
+            self._preview_seq = 0
+            self._preview_jpeg = None
+            self._oriented_seq = 0
+            self._oriented_jpeg = None
+            if self.jpeg is not None:
+                self.frames += 1
+                self.frame_ready.notify_all()
+        return dict(flipped=self.camera_flipped())
+
+    @staticmethod
+    def _rotate_180(image):
+        transpose = getattr(Image, 'Transpose', Image)
+        return image.transpose(transpose.ROTATE_180)
+
+    def orient_jpeg(self, raw, seq):
+        flipped = self.camera_flipped()
+        if not raw or not flipped or Image is None:
             return raw
         with self.lock:
-            if getattr(self, '_preview_seq', 0) == seq and getattr(self, '_preview_jpeg', None) is not None:
+            if (getattr(self, '_oriented_seq', 0) == seq
+                    and getattr(self, '_oriented_flip', False) == flipped
+                    and getattr(self, '_oriented_jpeg', None) is not None):
+                return self._oriented_jpeg
+        encoded = raw
+        try:
+            with Image.open(io.BytesIO(raw)) as image:
+                if image.mode != 'RGB':
+                    image = image.convert('RGB')
+                image = self._rotate_180(image)
+                out = io.BytesIO()
+                image.save(out, format='JPEG', quality=CAMERA_FLIP_JPEG_QUALITY, optimize=False)
+                candidate = out.getvalue()
+                if candidate:
+                    encoded = candidate
+        except (OSError, ValueError):
+            return raw
+        with self.lock:
+            if self.frames == seq and self.camera_flipped() == flipped:
+                self._oriented_seq = seq
+                self._oriented_flip = flipped
+                self._oriented_jpeg = encoded
+        return encoded
+
+    def preview_jpeg(self, raw, seq):
+        flipped = self.camera_flipped()
+        if not raw or Image is None or (not flipped and len(raw) <= CAMERA_PREVIEW_REENCODE_MIN_BYTES):
+            return raw
+        with self.lock:
+            if (getattr(self, '_preview_seq', 0) == seq
+                    and getattr(self, '_preview_flip', False) == flipped
+                    and getattr(self, '_preview_jpeg', None) is not None):
                 return self._preview_jpeg
         encoded = raw
         try:
             with Image.open(io.BytesIO(raw)) as image:
                 if image.mode != 'RGB':
                     image = image.convert('RGB')
+                if flipped:
+                    image = self._rotate_180(image)
                 out = io.BytesIO()
                 image.save(out, format='JPEG', quality=CAMERA_PREVIEW_JPEG_QUALITY, optimize=False)
                 candidate = out.getvalue()
-                if candidate and len(candidate) < len(raw):
+                if candidate and (flipped or len(candidate) < len(raw)):
                     encoded = candidate
         except (OSError, ValueError):
             return raw
         with self.lock:
-            if self.frames == seq:
+            if self.frames == seq and self.camera_flipped() == flipped:
                 self._preview_seq = seq
+                self._preview_flip = flipped
                 self._preview_jpeg = encoded
         return encoded
 
@@ -390,6 +457,8 @@ class Bench:
             jpeg, seq = self.jpeg, self.frames
         if preview:
             jpeg = self.preview_jpeg(jpeg, seq)
+        else:
+            jpeg = self.orient_jpeg(jpeg, seq)
         return jpeg, seq, True
 
     def camera_stop(self):
@@ -400,6 +469,8 @@ class Bench:
             self.jpeg = None
             self._preview_seq = 0
             self._preview_jpeg = None
+            self._oriented_seq = 0
+            self._oriented_jpeg = None
             self.frame_ready.notify_all()
             try:
                 if self.camera_light_status()['supported']:
@@ -569,7 +640,7 @@ class Bench:
             return dict(camera=dict(available=available_camera,
                 running=bool(self.camera and self.camera.poll() is None), ready=self.jpeg is not None,
                 device=self.camera_device, frames=self.frames, error=self.camera_error,
-                light=light,
+                light=light, flipped=self.camera_flipped(),
                 preview_fps_limit=CAMERA_PREVIEW_FPS,
                 fps=round((len(self.frame_times)-1)/(self.frame_times[-1]-self.frame_times[0]),1)
                     if len(self.frame_times)>1 and time.monotonic()-self.last_frame<2 else 0),
@@ -819,6 +890,8 @@ class Handler(BaseHTTPRequestHandler):
                     b.camera_stop()
                 elif path == '/api/camera/light':
                     b.set_camera_light(args.get('enabled'))
+                elif path == '/api/camera/flip':
+                    b.set_camera_flip(args.get('flipped'))
                 elif path == '/api/audio/volume':
                     b.set_volume(args.get('volume'))
                 elif path == '/api/audio/play':

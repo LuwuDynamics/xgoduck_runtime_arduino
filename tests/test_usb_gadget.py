@@ -3,7 +3,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -124,6 +124,27 @@ class USBGadgetTest(unittest.TestCase):
                         calls.index(['systemctl', 'start', 'arduino-router-serial.service']))
         self.assertLess(calls.index(['systemctl', 'start', 'adbd.service']),
                         calls.index(['systemctl', 'start', 'arduino-router-serial.path']))
+
+    def test_reset_host_bounces_through_device_without_restarting_adb(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'mode'
+            path.write_text('host\n')
+            writes = []
+            orig_write = Path.write_text
+
+            def track_write(p, data, *a, **kw):
+                if p == path:
+                    writes.append(data.strip())
+                return orig_write(p, data, *a, **kw)
+
+            gadget = Mock()
+            role = usb_role.USBRole(path, gadget)
+            with patch.object(Path, 'write_text', track_write):
+                role.reset_host(settle_s=0)
+            gadget.stop_for_host.assert_called_once()
+            gadget.start_for_device.assert_not_called()
+            self.assertEqual(writes, ['device', 'host'])
+            self.assertEqual(path.read_text(), 'host\n')
 
 
 if __name__ == '__main__':

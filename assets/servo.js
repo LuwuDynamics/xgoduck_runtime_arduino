@@ -67,6 +67,7 @@ const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 let active=false, busy=false, selectedId=null, scanTask=null, scanController=null, closing=false;
 const testJoints = new Map();
 const scannedIds = new Set();
+let protectionReadings = new Map();
 let jointModel;
 let testSession = null, testBusy = false, testRevision = 0;
 const editIds=['kp','kd','new-id','reset-mid','set-gains','set-id','read'];
@@ -145,6 +146,7 @@ function lock(value){
   const settingsLocked = value || testBusy || !!testSession;
   editIds.forEach(id=>$(id).disabled=settingsLocked||!scannedIds.has(selectedId));
   protectionIds.forEach(id=>$(id).disabled=settingsLocked);
+  $('protection-readings').querySelectorAll('button').forEach(b=>b.disabled=settingsLocked);
   $('scan').disabled=settingsLocked;
   $('scan-results').querySelectorAll('button').forEach(b=>b.disabled=settingsLocked);
   $('exit').disabled=value&&!scanController;
@@ -421,16 +423,32 @@ function protectionSummary(readings,field){
   ].filter(Boolean).join(' · ')||'—';
 }
 
+function protectionFieldLabel(field){
+  return field==='voltage_protection'?t('voltage protection','电压保护'):t('overcurrent protection','过流保护');
+}
+
 function translateProtectionReadings(){
   const labels={enabled:t('Enabled','已启用'),disabled:t('Disabled','已禁用'),unread:t('Read failed','未读到')};
   for(const cell of $('protection-readings').querySelectorAll('[data-protection-state]')){
-    cell.textContent=labels[cell.dataset.protectionState];
+    const state=cell.dataset.protectionState;
+    cell.textContent=labels[state];
+    if(cell.classList.contains('protection-toggle')&&cell.dataset.id&&cell.dataset.field){
+      const id=cell.dataset.id, field=cell.dataset.field, isEnabled=state==='enabled';
+      const action=isEnabled?t('click to disable','点击禁用'):t('click to enable','点击启用');
+      const tip=t(
+        `ID ${id} · ${protectionFieldLabel(field)} · ${labels[state]} (${action})`,
+        `ID ${id} · ${protectionFieldLabel(field)} · ${labels[state]}（${action}）`);
+      cell.title=tip;
+      cell.setAttribute('aria-label',tip);
+    }
   }
 }
 
 function renderProtectionReadings(readings){
+  protectionReadings=new Map(readings);
   const table=$('protection-readings');
   const rows=document.createDocumentFragment();
+  const settingsLocked=busy||testBusy||!!testSession;
   for(const [id,reply] of readings){
     const row=document.createElement('tr');
     const idCell=document.createElement('th');
@@ -439,10 +457,16 @@ function renderProtectionReadings(readings){
     row.append(idCell);
     if(reply){
       for(const field of ['voltage_protection','overcurrent_protection']){
-        const badge=document.createElement('span');
-        badge.className='protection-badge';
-        badge.dataset.protectionState=reply[field]?'enabled':'disabled';
-        row.insertCell().append(badge);
+        const button=document.createElement('button');
+        button.type='button';
+        button.className='protection-badge protection-toggle';
+        button.dataset.id=id;
+        button.dataset.field=field;
+        button.dataset.protectionState=reply[field]?'enabled':'disabled';
+        button.setAttribute('aria-pressed',String(reply[field]));
+        button.disabled=settingsLocked;
+        button.onclick=()=>toggleSingleProtection(id,field,!reply[field]);
+        row.insertCell().append(button);
       }
       const threshold=row.insertCell();
       threshold.className='protection-threshold';
@@ -481,6 +505,48 @@ async function readProtection(ids){
     }catch(_){}
   }
   if(!closing&&!document.hidden)renderProtectionReadings(readings);
+}
+
+async function toggleSingleProtection(id,field,enabled){
+  if(busy||closing||testBusy||testSession)return;
+  lock(true);
+  try{
+    await enter();
+    setText('protection-message',()=>t(
+      `${enabled?'Enabling':'Disabling'} ${protectionFieldLabel(field)} for ID ${id}…`,
+      `正在${enabled?'启用':'禁用'} ID ${id} 的${protectionFieldLabel(field)}…`));
+    let verified=false;
+    try{
+      const r=await api('servo',{action:`set_${field}`,target_id:id,protection_enabled:enabled});
+      if(r.ok===true&&r.op===17&&r.target_id===id&&typeof r.voltage_protection==='boolean'&&
+        typeof r.overcurrent_protection==='boolean'&&Number.isFinite(r.current_a)){
+        protectionReadings.set(id,r);
+        verified=r[field]===enabled;
+      }
+    }catch(_){}
+    if(!verified){
+      try{
+        const check=await api('servo',{action:'read_protection',target_id:id});
+        if(check.ok===true&&check.op===16&&check.target_id===id&&typeof check.voltage_protection==='boolean'&&
+          typeof check.overcurrent_protection==='boolean'&&Number.isFinite(check.current_a)){
+          protectionReadings.set(id,check);
+          verified=check[field]===enabled;
+        }else{
+          protectionReadings.set(id,null);
+        }
+      }catch(_){
+        protectionReadings.set(id,null);
+      }
+    }
+    if(closing||document.hidden)return;
+    renderProtectionReadings(protectionReadings);
+    setText('protection-message',()=>verified
+      ? t(`ID ${id} ${protectionFieldLabel(field)} ${enabled?'enabled':'disabled'}.`,
+          `ID ${id} 的${protectionFieldLabel(field)}已${enabled?'启用':'禁用'}。`)
+      : t(`Setting could not be verified for ID ${id}.`,
+          `以下舵机的设置未确认。ID ${id}。`));
+  }catch(e){setText('protection-message',()=>errorText(e));}
+  finally{lock(false);}
 }
 
 async function setProtectionSwitch(field,enabled){

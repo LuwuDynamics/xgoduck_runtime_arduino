@@ -1,4 +1,5 @@
 @media(prefers-reduced-motion:no-preference){html{scroll-behavior:smooth}}
+.page-calibrate [hidden]{display:none !important}
 .page-calibrate #message{margin:14px 0 0}
 
 .cal-enlarge{display:block;width:100%;padding:0;border:0;border-radius:0;background:transparent;cursor:zoom-in;line-height:0}
@@ -46,6 +47,11 @@
 #single-pictures .single-zone-photo{display:block;width:fit-content;max-width:100%;margin:auto;position:relative}
 #single-pictures .single-zone-photo img{width:auto;max-width:100%;height:auto;max-height:clamp(180px,24vw,260px)}
 #single-panel [role=status]:not([hidden]){margin-top:10px}
+.cal-single-progress{margin-left:auto;padding:3px 10px;border:1px solid #2f6b66;border-radius:999px;background:#112a30;color:#8ce2cc;font-size:12.5px;font-weight:600;white-space:nowrap}
+.cal-bd-guide{margin:0 0 16px;padding:14px 16px;border:1px solid #495d37;border-radius:12px;background:#162219}
+.cal-bd-intro{margin:0 0 10px;color:#dbe8d3;font-size:14px;line-height:1.55}
+.cal-bd-guide .cal-steps{margin-bottom:12px;font-size:13.5px;color:#d6e3ec}
+.cal-bd-guide .warn{margin:0}
 #pose-status{color:#9cafc3;font-size:14px}
 #pose-status[data-state="saved"]{color:#8ce2cc}
 #pose-status[data-state="error"]{color:#ff9a9a}

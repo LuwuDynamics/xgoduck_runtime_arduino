@@ -39,7 +39,11 @@ static atomic_t registeredSession = ATOMIC_INIT(-1);
 static atomic_t notifyDrops = ATOMIC_INIT(0), bridgeReconnects = ATOMIC_INIT(0);
 static atomic_t bridgeReadyUs = ATOMIC_INIT(0);
 static atomic_t lastHostRxUs = ATOMIC_INIT(0);
+static atomic_t torqueEnabledFlag = ATOMIC_INIT(0);
 static ImuSnapshot imuSnapshot = {};
+static ImuCodPacket imuCodReply = {{'D','C','I','1'}, 1, 0, 0, 0, 0, 0xFF, 0, 0, {0}, 0, {0}, 0, {0}, 0};
+static ImuCodRequest imuCodReq = {};
+static bool imuCodPending = false;
 static CommandPacket latest = {};
 static bool pending = false;
 static uint32_t invalidCommands = 0, reportDrops = 0;
@@ -95,7 +99,47 @@ static void imuTask(void*, void*, void*) {
       failedReads = zeroFrames = 0;
       deadline = micros();
       previousSampleUs = 0;
-      if (!configured) { ++out.errors; nextInitUs = micros() + 1000000u; }
+      if (configured) {
+        k_mutex_lock(&imuMu, K_FOREVER);
+        qmiFillCodPacket(imuCodReply, IMU_COD_STATUS, 1, imuCodPending ? 1 : 0, imuCodReply.seq);
+        k_mutex_unlock(&imuMu);
+      } else {
+        ++out.errors; nextInitUs = micros() + 1000000u;
+      }
+    }
+    if (configured) {
+      bool hasCod = false;
+      ImuCodRequest codReq = {};
+      k_mutex_lock(&imuMu, K_FOREVER);
+      if (imuCodPending) {
+        codReq = imuCodReq;
+        imuCodPending = false;
+        hasCod = true;
+      }
+      k_mutex_unlock(&imuMu);
+      if (hasCod) {
+        bool opOk = false;
+        bool sensorOk = true;
+        if (!atomic_get(&torqueEnabledFlag)) {
+          if (codReq.op == IMU_COD_RUN) {
+            sensorOk = qmiRunCod(opOk);
+          } else if (codReq.op == IMU_COD_APPLY) {
+            sensorOk = qmiApplyGyroGains(codReq.gains, opOk);
+          }
+        }
+        k_mutex_lock(&imuMu, K_FOREVER);
+        qmiFillCodPacket(imuCodReply, codReq.op, opOk ? 1 : 0, 0, codReq.seq);
+        k_mutex_unlock(&imuMu);
+        if (!sensorOk) {
+          out.sample.ok = 0;
+          configured = false;
+          qmiAddr = 0;
+          nextInitUs = micros() + 1000000u;
+        } else {
+          deadline = micros();
+          previousSampleUs = 0;
+        }
+      }
     }
     const uint32_t start = micros();
     if (configured) {
@@ -804,6 +848,7 @@ static void controlTask(void*, void*, void*) {
     } else {
       previousEnabled = false;
     }
+    atomic_set(&torqueEnabledFlag, enabled ? 1 : 0);
     drainServoRx();
     beginStateRead();
     memset(servoVoltage, 0, sizeof(servoVoltage));
@@ -967,6 +1012,40 @@ static void reportTask(void*, void*, void*) {
   }
 }
 
+// Non-blocking IMU COD RPC: STATUS returns snapshot; RUN/APPLY queues for imuTask.
+static MsgPack::bin_t<uint8_t> handleImuCod(MsgPack::bin_t<uint8_t> bytes) {
+  ImuCodPacket reply;
+  ImuCodRequest req = {};
+  const bool valid = bytes.size() == sizeof(req) &&
+                     memcmp(bytes.data(), "DCQ1", 4) == 0;
+  if (valid) memcpy(&req, bytes.data(), sizeof(req));
+  k_mutex_lock(&imuMu, K_FOREVER);
+  if (!valid || req.op > IMU_COD_APPLY) {
+    reply = imuCodReply;
+    reply.ok = 0;
+  } else if (req.op == IMU_COD_STATUS) {
+    reply = imuCodReply;
+  } else if (!imuCodReply.busy && !imuCodPending && !atomic_get(&torqueEnabledFlag) && qmiAddr != 0) {
+    imuCodReq = req;
+    imuCodPending = true;
+    imuCodReply.busy = 1;
+    imuCodReply.op = req.op;
+    imuCodReply.ok = 0;
+    imuCodReply.seq = req.seq;
+    reply = imuCodReply;
+  } else {
+    reply = imuCodReply;
+    reply.op = req.op;
+    reply.ok = 0;
+    reply.seq = req.seq;
+  }
+  k_mutex_unlock(&imuMu);
+  MsgPack::bin_t<uint8_t> out;
+  out.resize(sizeof(reply));
+  memcpy(out.data(), &reply, sizeof(reply));
+  return out;
+}
+
 // Reassert the MCU routes with the reliable Router, which accepts a repeat bind from the owner.
 static bool routeRegistered(const char *name) {
   bool registered = false;
@@ -992,6 +1071,7 @@ static void bridgeTask(void*, void*, void*) {
   provideRoute("duck_servo", receiveServo);
   provideRoute("duck_tof", readTof);
   provideRoute("duck_show_ip", receiveStartupIp);
+  provideRoute("duck_imu_cod", handleImuCod);
 
   // RouterBridge owns UART setup, retries and session resets. Only bind each handler
   // once: a new session restores its registrations in the library update thread.
@@ -1000,7 +1080,8 @@ static void bridgeTask(void*, void*, void*) {
     const bool routesReady = link->connected() &&
         routeRegistered("duck_command") && routeRegistered("duck_cal") &&
         routeRegistered("duck_servo") && routeRegistered("duck_tof") &&
-        routeRegistered("duck_show_ip") && link->session() == session;
+        routeRegistered("duck_show_ip") && routeRegistered("duck_imu_cod") &&
+        link->session() == session;
     if (routesReady) {
       atomic_set(&registeredSession, session);
       if (!atomic_get(&bridgeReady)) atomic_set(&bridgeReadyUs, micros());

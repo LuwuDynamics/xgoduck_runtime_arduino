@@ -98,6 +98,13 @@ class ProxyTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.requests[-1].url.path, '/api/audio/volume')
         self.assertEqual(self.requests[-1].content, b'{"volume":75}')
 
+    async def test_camera_flip_setting_forwarded(self):
+        response = await self.client.post('/api/media/camera/flip', json={'flipped': True},
+                                         headers={'X-Device-Test': '1'})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(self.requests[-1].url.path, '/api/camera/flip')
+        self.assertEqual(self.requests[-1].content, b'{"flipped":true}')
+
     async def test_camera_light_uses_protected_write_route(self):
         response = await self.client.post('/api/media/camera/light', json={'enabled': False})
         self.assertEqual(response.status_code, 403)
