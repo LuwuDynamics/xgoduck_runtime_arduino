@@ -85,7 +85,7 @@
     34
   ],
   "sha256": {
-    "assets/calibrate.html": "9904d200c6ce22e27d2160da3bb51e174dc5b239c58c0199efd271fa73994f5b",
+    "assets/calibrate.html": "60af903cde9e79508f4e20d6bad58cb06ed39c12dc3e92805ff9f3cd663ea796",
     "assets/calibrate.js": "01a24ab7170d6e026438529e7db861c7fe7da2776bdea8abd189ac86c52fc178",
     "assets/calibrate.css": "2ce6aca455c44cfa25da1e650b4dde0ec48a5e78537cb825810927b5d1e4da2b",
     "assets/imu-calibration-pose.png": "eb0415f86555cab9fb6f70d017b55aff6ad9dc6ec8e81775bac0a20177ff1da5",
