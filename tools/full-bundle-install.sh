@@ -108,10 +108,11 @@ if (("${#required_cli[@]}")); then
     sudo -n env "${apt_env[@]}" apt-get -y --no-remove install "${required_cli[@]}"
 fi
 cli_version=$(dpkg-query -W -f='${Version}' arduino-app-cli)
-if ! arduino-app-cli version | grep -Fxq "daemon version: $cli_version"; then
+# Read all CLI output so a successful match cannot trigger SIGPIPE under pipefail.
+if ! arduino-app-cli version | grep -Fx "daemon version: $cli_version" >/dev/null; then
     sudo -n systemctl restart arduino-app-cli.service
 fi
-arduino-app-cli app install --help | grep -Fq -- '--no-prepare'
+arduino-app-cli app install --help | grep -F -- '--no-prepare' >/dev/null
 
 image=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["image"])' "$bundle/image.json")
 image_id=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["image_id"])' "$bundle/image.json")
