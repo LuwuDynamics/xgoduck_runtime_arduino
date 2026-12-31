@@ -429,8 +429,14 @@ window.addEventListener('pageshow', event => {
 });
 
 let imuCodDialogDismissedFor = null;
+function imuPromptReason(state) {
+  if (!imuReady || !state || !state.calibrated || state.active) return null;
+  if (state.cod_needed) return state.cod_reason === 'board_changed' ? 'board_changed' : 'cod_missing';
+  if (state.pitch_calibrated === false) return 'pitch_missing';
+  return null;
+}
 function imuCodSessionKey(state) {
-  return 'xgoduck.imuCodPromptDismissed:' + (state?.cod_usid || 'default') + ':' + (state?.cod_reason || 'missing');
+  return 'xgoduck.imuCodPromptDismissed:' + (state?.cod_usid || 'default') + ':' + (imuPromptReason(state) || 'none');
 }
 function isImuCodDismissed(state) {
   const key = imuCodSessionKey(state);
@@ -509,21 +515,35 @@ function updateStartupChecks(status) {
       ? t('IMU online. No valid calibration is loaded.', 'IMU 在线，当前没有有效的标定。')
       : t('IMU online. Calibration has not been saved.', 'IMU 在线，尚未保存标定。'));
   }
-  const needsCod = imuReady && imuState && imuState.calibrated && imuState.cod_needed && !imuState.active;
-  $('imu-cod-warning').hidden = !needsCod;
+  const imuReason = imuPromptReason(imuState);
+  const needsImuUpgrade = Boolean(imuReason);
+  $('imu-cod-warning').hidden = !needsImuUpgrade;
   const codDialog = $('imu-cod-dialog');
-  if (needsCod) {
-    const boardChanged = imuState.cod_reason === 'board_changed';
-    setText('imu-cod-text', () => boardChanged
-      ? t('A new board or IMU was detected. Please recalibrate the IMU to calibrate gyroscope sensitivity.',
-          '检测到更换了主板或 IMU 传感器，请重新标定 IMU 以校准陀螺仪精度。')
-      : t('IMU has not completed the new gyroscope sensitivity calibration (COD), which may affect rolling stability.',
-          'IMU 尚未完成新版陀螺仪精度校准（COD），可能影响翻滚等动态动作稳定性，建议重新标定一次。'));
-    setText('imu-cod-dialog-desc', () => boardChanged
-      ? t('A different IMU sensor was detected on this robot. Recalibrating the IMU takes about 3 seconds while held upright and still, and ensures accurate attitude and rolling stability.',
-          '检测到当前主板/IMU 与原标定记录不一致。请前往标定页扶稳静置约 3 秒完成一次 IMU 标定，确保陀螺仪灵敏度与零偏准确。')
-      : t('This update adds on-chip gyroscope sensitivity calibration (COD), which greatly improves rolling and dynamic stability. Complete one 3-second IMU calibration to save it permanently (normal walking still works beforehand).',
-          '新版固件新增了 IMU 芯片级陀螺仪灵敏度自校准（COD），可大幅提升翻滚等动态动作稳定性。在标定页静置约 3 秒完成一次即可永久生效（未校准前仍可正常走路）。'));
+  if (needsImuUpgrade) {
+    setText('imu-cod-text', () => {
+      if (imuReason === 'board_changed') {
+        return t('A new board or IMU was detected. Please complete the two-step IMU calibration to calibrate gyroscope sensitivity.',
+          '检测到更换了主板或 IMU 传感器，请前往标定页重新完成两步 IMU 标定。');
+      }
+      if (imuReason === 'cod_missing') {
+        return t('IMU has not completed the new two-step gyroscope calibration (COD + pitch scale), which may affect rolling and getup stability.',
+          'IMU 尚未完成新版两步陀螺仪精度标定（含 COD 与俯仰灵敏度），可能影响翻滚、起身等动态稳定性，建议重新标定一次。');
+      }
+      return t('IMU has not completed Step 2 (pitch gyroscope sensitivity) of the new two-step calibration. Recalibrating is recommended for best rolling and getup stability.',
+        'IMU 尚未完成新版两步标定（缺第 2 步俯仰灵敏度校准），如翻滚、起身等动作偶发不稳，建议重新标定一次。');
+    });
+    setText('imu-cod-dialog-desc', () => {
+      if (imuReason === 'board_changed') {
+        return t('A different IMU sensor was detected on this robot. Complete the two-step IMU calibration (hold upright still ~3 s, then lay flat forward ~1 s to finish automatically) to ensure accurate attitude and rolling stability.',
+          '检测到当前主板/IMU 与原标定记录不一致。请前往标定页完成新版两步 IMU 标定（竖直静置约 3 秒，再向前趴平静置约 1 秒自动完成），确保陀螺仪灵敏度与零偏准确。');
+      }
+      if (imuReason === 'cod_missing') {
+        return t('This update adds two-step IMU calibration (on-chip COD + pitch gyro scale), greatly improving rolling and getup stability. Hold upright still (~3 s), then lay flat forward (~1 s) to finish automatically and save permanently (normal operation still works beforehand).',
+          '新版固件新增了芯片级自校准（COD）与俯仰灵敏度两步标定，可大幅提升翻滚、起身等动态动作稳定性。在标定页竖直静置约 3 秒、再向前趴平静置约 1 秒即可自动完成并永久生效（未重新标定前仍可正常使用）。');
+      }
+      return t('This update upgrades IMU calibration to a two-step flow with Step 2 pitch gyroscope scale calibration to further improve rolling and getup stability. Hold upright still (~3 s), then lay flat forward (~1 s) on the calibration page to finish automatically and save permanently (normal operation still works beforehand).',
+        '新版升级了两步 IMU 标定，新增第 2 步俯仰陀螺仪灵敏度校准，可进一步提升翻滚、起身等动作稳定性。前往标定页按示范竖直静置约 3 秒、再向前趴平静置约 1 秒即可自动完成并永久保存（未重新标定前仍可正常使用）。');
+    });
     if (codDialog && !codDialog.open && !isImuCodDismissed(imuState)
         && !document.querySelector('dialog[open]')) {
       codDialog.showModal();

@@ -445,6 +445,65 @@ class ForwardControllerTest(unittest.TestCase):
             cockpit(driver, 12, 'stand')
         self.assertEqual(cockpit(driver, 13, 'torque_off')['mode'], 'off')
 
+    def test_cockpit_headstand_enters_and_exits_with_inverted_feedback(self):
+        self.ready_cockpit()
+        cockpit = self.access.cockpit_motion
+        owner = 'a' * 24
+        self.assertTrue(cockpit(owner, 1, 'headstand')['preparing'])
+        self.assertEqual(self.c.action_preparation['name'], 'headstand')
+        self.finish_preparation()
+        self.assertTrue(self.c.headstand_active)
+        self.assertEqual(self.c.status()['active_model'], 'xgoduck_headstand_flip.onnx')
+        for sequence, kind in enumerate(('headstand', 'default_pose', 'stand', 'roulade', 'sit'), 2):
+            with self.assertRaises(ValueError):
+                cockpit(owner, sequence, kind)
+        with self.assertRaises(ValueError):
+            cockpit(owner, 7, 'begin', [.1, 0, 0])
+        self.c.filtered['grav'] = [.2, 0., .98]
+        self.assertTrue(cockpit(owner, 8, 'headstand_exit')['ok'])
+        self.assertFalse(self.c.headstand_active)
+        self.assertEqual(self.c.recovery.phase, 'getup')
+        self.assertTrue(cockpit(owner, 9, 'headstand_exit')['ok'])
+        self.assertIsNone(self.c.action_preparation)
+
+    def test_cockpit_headstand_cancel_stop_and_torque_off(self):
+        cockpit = self.access.cockpit_motion
+        owner = 'a' * 24
+        for i, kind in enumerate(('headstand_exit', 'stop', 'torque_off')):
+            self.ready_cockpit()
+            cockpit(owner, i*2+1, 'headstand')
+            if kind != 'headstand_exit':
+                self.finish_preparation()
+            if kind == 'stop':
+                self.c.filtered['grav'] = [.2, 0., .98]
+            cockpit(owner, i*2+2, kind)
+            self.assertIsNone(self.c.action_preparation)
+            self.assertFalse(self.c.headstand_active)
+            if kind == 'stop':
+                self.assertEqual(self.c.recovery.phase, 'getup')
+                self.c.recovery.phase = 'walk'
+        self.assertEqual(self.c.mode, 'off')
+
+    def test_cockpit_headstand_rejects_bd_fallback_roller_and_other_owners(self):
+        self.assertTrue(self.c.headstand_policy.loaded)
+        cockpit = self.access.cockpit_motion
+        owner = 'b' * 24
+        conflicts = (('robot_profile', 'bd'), ('headstand_policy', None), ('roller_mode', True),
+                     ('input_source', 'gamepad'), ('mode', 'calibrate'), ('mode', 'hold'),
+                     ('battery_phase', 'low'))
+        for i, (field, value) in enumerate(conflicts, 1):
+            self.ready_cockpit()
+            with self.subTest(field=field, value=value), patch.object(self.c, field, value):
+                self.feedback()
+                with self.assertRaises(ValueError):
+                    cockpit(owner, i, 'headstand')
+                self.assertIsNone(self.c.action_preparation)
+        self.ready_cockpit()
+        cockpit('a' * 24, 1, 'begin', [.1, 0, 0])
+        with self.assertRaisesRegex(ValueError, 'Another cockpit'):
+            cockpit(owner, len(conflicts)+1, 'headstand')
+        self.assertIsNone(self.c.action_preparation)
+
     def test_cockpit_pose_buttons_preserve_other_axes_and_respect_motion_state(self):
         self.ready_cockpit()
         cockpit, driver = self.access.cockpit_motion, 'a' * 24

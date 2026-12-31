@@ -3,9 +3,10 @@
 .telemetry-grid{display:grid;grid-template-columns:minmax(180px,1fr) 1.4fr;gap:18px;align-items:start}.imu-lines{font:13px/1.7 ui-monospace,monospace;color:#8ce2cc}.imu-lines b{display:inline-block;min-width:3.2em;color:#9cafc3;font-weight:normal}.telemetry .table{max-height:220px}.telemetry td,.telemetry th{padding:4px 8px;font-size:13px}tr.missing{color:#9cafc3;opacity:.55}@media(max-width:620px){.telemetry-grid{grid-template-columns:1fr}}
 .header-actions{display:flex;align-items:center;gap:14px;flex-wrap:wrap}.nav{display:flex;gap:10px;flex-wrap:wrap}.nav a{color:#9cafc3;text-decoration:none;padding:8px 12px;border:1px solid #26384b;border-radius:8px;background:#0e1924}.nav a:hover{color:#fff;border-color:#3c5b78}.nav a[aria-current=page]{color:#8ce2cc;border-color:#3c8f7a}
 .panel-header{flex-direction:column;align-items:stretch}
+.panel-header .header-actions,.panel-header .nav{gap:8px}
 .panel-header .nav a,.panel-header .header-actions > button{
   display:inline-flex;align-items:center;justify-content:center;
-  min-height:44px;padding:8px 12px;white-space:nowrap;
+  min-height:44px;padding:8px 10px;white-space:nowrap;
 }
 .warn{background:#3a2a12;border:1px solid #8a6a2a;color:#f1ca86;padding:12px 14px;border-radius:10px;margin:12px 0}
 .cal-list{display:flex;flex-direction:column;gap:12px}.cal-row{display:grid;grid-template-columns:minmax(160px,180px) 1fr auto;gap:12px;align-items:center;padding:12px;border:1px solid #26384b;border-radius:10px;background:#0e1924}.cal-row.done{background:#143028;border-color:#2f6b55}.cal-row input[type=range]{margin:0;width:100%}.cal-meta{display:flex;flex-direction:column;gap:2px;font-size:13px}.cal-meta b{font-size:15px}.cal-actions{display:flex;align-items:center;gap:10px;min-width:140px;justify-content:flex-end}.cal-actions span{font:13px monospace;color:#8ce2cc;min-width:42px;text-align:right}

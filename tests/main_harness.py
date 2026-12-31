@@ -15,6 +15,7 @@ import threading
 import time
 import struct
 from types import ModuleType
+from unittest.mock import patch
 from http.server import BaseHTTPRequestHandler
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -214,7 +215,13 @@ def main():
             try:
                 with TestClient(WebUI.instance.app) as client:
                     version = (ROOT / 'version.txt').read_text().strip()
-                    assert client.get('/api/version').json() == {'version': version}
+                    with patch('app_update.fetch_release', return_value='99.0.0') as fetch:
+                        assert client.get('/api/version').json() == {'version': version}
+                        fetch.assert_not_called()
+                        for _ in range(2):
+                            assert client.get('/api/version/latest').json() == {
+                                'latest_version': '99.0.0', 'update_available': True}
+                        fetch.assert_called_once_with()
                     wait_for(lambda: state['controller'].inferred > 5)
                     voice = wait_for(lambda: (s if (s := client.get('/api/voice/status').json()).get('state') == 'disabled' else None))
                     assert Bridge.servo_ops == [], 'Voice startup touched servo parameters'

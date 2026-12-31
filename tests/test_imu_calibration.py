@@ -1,5 +1,6 @@
 """Upstream standing offsets through the AI App's persistent calibration path."""
 import json
+import math
 from pathlib import Path
 import sys
 import tempfile
@@ -12,7 +13,7 @@ sys.path.insert(0, str(ROOT / 'python'))
 
 from controller import Controller
 from motion_calibration import AppController
-from standing_imu import ImuCorrection, disable, estimate, load, save
+from standing_imu import ImuCorrection, disable, estimate, estimate_pitch_gyro_scale, load, save
 import wire
 from wire import ALL_MASK, COMMAND, DISARM, Feedback
 
@@ -501,6 +502,212 @@ class ImuCalibrationTest(unittest.TestCase):
             self.assertFalse(st['cod_supported'])
             self.assertFalse(st['cod_needed'])
             self.assertIsNone(st['cod'])
+
+    def test_gyro_scale_validation_and_apply(self):
+        record = estimate(samples())
+        # Legacy record without gyro_scale defaults to [1, 1, 1].
+        self.assertEqual(ImuCorrection(record).gyro_scale, [1.0, 1.0, 1.0])
+        record['gyro_scale'] = [1.0, 1.27, 1.0]
+        corr = ImuCorrection(record)
+        acc, gyro = corr.apply([2., 3., -8.], [2.8, 9.5, 1.2])
+        self.assertAlmostEqual(acc[2], -8.8)
+        self.assertAlmostEqual(gyro[0], 2.0)
+        self.assertAlmostEqual(gyro[1], (9.5 - (-0.5)) * 1.27)
+        self.assertAlmostEqual(gyro[2], 0.0)
+        for bad in ([1.0, 0.5, 1.0], [1.0, 1.8, 1.0], [1.0, float('nan'), 1.0], [1.0, 1.0]):
+            bad_rec = dict(record, gyro_scale=bad)
+            with self.assertRaisesRegex(ValueError, 'Invalid IMU gyroscope scale|three values|nonfinite'):
+                ImuCorrection(bad_rec)
+
+    def _synthetic_tilt_rows(self, *, true_gain_y=0.785, target_deg=88.0, roll_amp_deg=0.0,
+                             acc_offset=(0.79, 1.32, 0.55), gyro_zero=(0.14, -15.02, -1.56),
+                             t0=0.0, upright_s=0.40, move_s=1.20, hold_s=0.75, axis='pitch'):
+        rows = []
+        t = t0
+        dt = 0.01
+        n_up = round(upright_s / dt)
+        n_mv = round(move_s / dt)
+        n_hd = round(hold_s / dt)
+        th_max = math.radians(target_deg)
+        roll_max = math.radians(roll_amp_deg)
+
+        def acc_for(pitch_rad, roll_rad):
+            # Upright gravity is [0, 0, -9.8]; pitch forward moves gravity toward +X, roll moves toward +Y.
+            cp, sp = math.cos(pitch_rad), math.sin(pitch_rad)
+            cr, sr = math.cos(roll_rad), math.sin(roll_rad)
+            gx = 9.8 * sp * cr
+            gy = 9.8 * sr
+            gz = -9.8 * cp * cr
+            return [gx - acc_offset[0], gy - acc_offset[1], gz - acc_offset[2]]
+
+        for _ in range(n_up):
+            rows.append((t, acc_for(0.0, 0.0), list(gyro_zero)))
+            t += dt
+        for i in range(1, n_mv + 1):
+            u = i / n_mv
+            th = 0.5 * th_max * (1.0 - math.cos(math.pi * u))
+            dth_dps = math.degrees(0.5 * th_max * (math.pi / move_s) * math.sin(math.pi * u))
+            # Optional smooth roll bump that returns to 0 at end
+            r_rad = roll_max * math.sin(math.pi * u)
+            dr_dps = math.degrees(roll_max * (math.pi / move_s) * math.cos(math.pi * u))
+            if axis == 'pitch':
+                a = acc_for(th, r_rad)
+                g = [gyro_zero[0] + dr_dps, gyro_zero[1] + dth_dps * true_gain_y, gyro_zero[2]]
+            else:
+                a = acc_for(0.0, th)
+                g = [gyro_zero[0] + dth_dps, gyro_zero[1], gyro_zero[2]]
+            rows.append((t, a, g))
+            t += dt
+        for _ in range(n_hd):
+            a = acc_for(th_max, 0.0) if axis == 'pitch' else acc_for(0.0, th_max)
+            rows.append((t, a, list(gyro_zero)))
+            t += dt
+        return rows
+
+    def test_estimate_pitch_gyro_scale_accuracy_and_rejections(self):
+        acc_off = [0.79, 1.32, 0.55]
+        gyro_z = [0.14, -15.02, -1.56]
+        for gain in (0.785, 1.0, 1.15):
+            rows = self._synthetic_tilt_rows(true_gain_y=gain, target_deg=88.0,
+                                             acc_offset=acc_off, gyro_zero=gyro_z)
+            res = estimate_pitch_gyro_scale(rows, acc_off, gyro_z)
+            self.assertAlmostEqual(res['gyro_scale'][1], 1.0 / gain, delta=0.008)
+            self.assertEqual(res['gyro_scale'][0], 1.0)
+            self.assertEqual(res['gyro_scale'][2], 1.0)
+            self.assertLess(res['measurement']['fit_error_deg'], 0.5)
+
+        # Realistic slow 4.5s hand tilt on an under-sensitive 0.78x chip with +-4 dps zero-mean roll/yaw hand tremor must pass!
+        slow_noisy = self._synthetic_tilt_rows(true_gain_y=0.78, target_deg=78.0, move_s=4.5,
+                                               acc_offset=acc_off, gyro_zero=gyro_z)
+        slow_noisy = [
+            (t, a, [
+                g[0] + (4.0 * math.sin(10.0 * t) if 0.45 <= t <= 4.9 else 0.0),
+                g[1],
+                g[2] + (4.0 * math.cos(9.0 * t) if 0.45 <= t <= 4.9 else 0.0),
+            ])
+            for t, a, g in slow_noisy
+        ]
+        res_slow = estimate_pitch_gyro_scale(slow_noisy, acc_off, gyro_z)
+        self.assertAlmostEqual(res_slow['gyro_scale'][1], 1.0 / 0.78, delta=0.015)
+
+        # Reject sideways roll
+        sideways = self._synthetic_tilt_rows(axis='roll', target_deg=85.0,
+                                             acc_offset=acc_off, gyro_zero=gyro_z)
+        with self.assertRaisesRegex(ValueError, 'rolling.*sideways'):
+            estimate_pitch_gyro_scale(sideways, acc_off, gyro_z)
+
+        # Reject horizontal yaw turn during pitch transition
+        yaw_turn = self._synthetic_tilt_rows(true_gain_y=1.0, target_deg=88.0,
+                                             acc_offset=acc_off, gyro_zero=gyro_z)
+        yaw_turn = [
+            (t, a, [g[0], g[1], g[2] + (90.0 if 0.45 <= t <= 1.55 else 0.0)])
+            for t, a, g in yaw_turn
+        ]
+        with self.assertRaisesRegex(ValueError, 'turning sideways|inconsistent'):
+            estimate_pitch_gyro_scale(yaw_turn, acc_off, gyro_z)
+
+        # Reject small tilt angle (< 55 deg)
+        small = self._synthetic_tilt_rows(target_deg=30.0, acc_offset=acc_off, gyro_zero=gyro_z)
+        with self.assertRaisesRegex(ValueError, 'too small'):
+            estimate_pitch_gyro_scale(small, acc_off, gyro_z)
+
+        # Reject out-of-range sensitivity (0.40x -> sy=2.5 > 1.55)
+        bad_chip = self._synthetic_tilt_rows(true_gain_y=0.40, target_deg=90.0,
+                                             acc_offset=acc_off, gyro_zero=gyro_z)
+        with self.assertRaisesRegex(ValueError, 'out of range|too small'):
+            estimate_pitch_gyro_scale(bad_chip, acc_off, gyro_z)
+
+    def _run_two_step_worker(self, app, job, frame_stream):
+        start = time.monotonic()
+        elapsed_ms = 0
+        idx = 0
+
+        def advance(delay):
+            nonlocal elapsed_ms, idx
+            elapsed_ms += round(delay * 1000)
+            if idx < len(frame_stream) and (delay >= 0.5 or elapsed_ms % 10 == 0):
+                stamp, acc, gyro = frame_stream[idx]
+                idx += 1
+                self.supply_feedback(app, (stamp, acc, gyro))
+            return False
+
+        with patch('controller.time.monotonic', side_effect=lambda: start + elapsed_ms / 1000), \
+                patch.object(app.stop_event, 'wait', side_effect=advance):
+            job['target'](*job['args'])
+
+    def test_two_step_calibration_saves_step1_and_applies_pitch_scale(self):
+        acc_off = [0.79, 1.32, 0.55]
+        gyro_z = [0.14, -15.02, -1.56]
+        upright_acc = [-acc_off[0], -acc_off[1], -9.8 - acc_off[2]]
+        # Step 1 settling + 1.5s upright (155 frames) followed immediately by smooth 90 deg pitch tilt + hold.
+        step1 = [(0.50 + i * 0.01, upright_acc, list(gyro_z)) for i in range(155)]
+        step2 = self._synthetic_tilt_rows(
+            true_gain_y=0.79, target_deg=90.0, acc_offset=acc_off, gyro_zero=gyro_z,
+            t0=step1[-1][0] + 0.01, upright_s=0.10, move_s=1.0, hold_s=0.80,
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'imu-calibration.json'
+            app = Controller(Mock(), imu_calibration_path=path)
+            self.supply_feedback(app, (0.01, upright_acc, list(gyro_z)))
+            with patch('controller.threading.Thread') as worker:
+                st0 = app.start_imu_calibration(two_step=True)
+            self.assertTrue(st0['active'])
+            self.assertTrue(st0['two_step'])
+            job = worker.call_args.kwargs
+            with patch('builtins.print'):
+                self._run_two_step_worker(app, job, step1 + step2)
+            st = app.status()['imu_calibration']
+            self.assertEqual(st['state'], 'saved')
+            self.assertFalse(st['active'])
+            self.assertTrue(st['calibrated'])
+            self.assertTrue(st['pitch_calibrated'])
+            self.assertAlmostEqual(st['gyro_scale'][1], 1.0 / 0.79, delta=0.01)
+            saved = load(path)
+            self.assertAlmostEqual(saved['gyro_scale'][1], 1.0 / 0.79, delta=0.01)
+            # Live filter now scales pitch gyro immediately.
+            _, corrected_gyro = app.filter.correct_imu(upright_acc, [gyro_z[0], gyro_z[1] + 10.0, gyro_z[2]])
+            self.assertAlmostEqual(corrected_gyro[1], 10.0 * saved['gyro_scale'][1], delta=0.05)
+
+    def test_two_step_skip_and_standalone_pitch_preserve_step1(self):
+        acc_off = [0.5, 0.2, 0.1]
+        gyro_z = [0.1, -2.0, 0.3]
+        upright_acc = [-acc_off[0], -acc_off[1], -9.8 - acc_off[2]]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'imu-calibration.json'
+            app = Controller(Mock(), imu_calibration_path=path)
+            self.supply_feedback(app, (0.01, upright_acc, list(gyro_z)))
+            # Complete Step 1 first
+            step1 = [(0.50 + i * 0.01, upright_acc, list(gyro_z)) for i in range(155)]
+            with patch('controller.threading.Thread') as worker:
+                app.start_imu_calibration(two_step=False)
+            with patch('builtins.print'):
+                self._run_two_step_worker(app, worker.call_args.kwargs, step1)
+            self.assertFalse(app.status()['imu_calibration']['pitch_calibrated'])
+
+            # Start standalone Step 2, verify skip preserves Step 1 cleanly
+            with patch('controller.threading.Thread'):
+                st_pitch = app.start_imu_pitch_calibration()
+            self.assertTrue(st_pitch['active'])
+            self.assertEqual(st_pitch['phase'], 'pitch_wait_upright')
+            st_skip = app.skip_imu_pitch_calibration()
+            self.assertFalse(st_skip['active'])
+            self.assertEqual(st_skip['state'], 'saved')
+            self.assertTrue(st_skip['pitch_skipped'])
+            self.assertEqual(st_skip['gyro_scale'], [1.0, 1.0, 1.0])
+
+            # Now run standalone Step 2 to completion
+            pitch_rows = self._synthetic_tilt_rows(
+                true_gain_y=0.80, target_deg=88.0, acc_offset=acc_off, gyro_zero=gyro_z,
+                t0=3.0, upright_s=0.35, move_s=1.0, hold_s=0.80,
+            )
+            with patch('controller.threading.Thread') as worker2:
+                app.start_imu_pitch_calibration()
+            with patch('builtins.print'):
+                self._run_two_step_worker(app, worker2.call_args.kwargs, pitch_rows)
+            st_done = app.status()['imu_calibration']
+            self.assertEqual(st_done['state'], 'saved')
+            self.assertTrue(st_done['pitch_calibrated'])
+            self.assertAlmostEqual(st_done['gyro_scale'][1], 1.25, delta=0.01)
 
     @staticmethod
     def supply_feedback(app, row):

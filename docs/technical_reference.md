@@ -108,7 +108,7 @@ The app boots in **inference only**: the network runs, torque stays off. From th
 | Walk / get up | Enables position control and the recovery state machine. |
 | Pick | While upright in walk, runs `xgoduck_pick.onnx` for 4 s, then returns to walk. |
 | Sit / Stand | Holds sit; Stand runs for 1.2 s, then returns to the selected walking policy. |
-| left_kick / right_kick | Runs the selected kick for 0.4 s, then returns to the selected walking policy. |
+| left_kick / right_kick | Runs the selected kick for 0.6 s, then returns to the selected walking policy. |
 | Torque off | Disables position control. |
 
 Closing or backgrounding the page sends zero travel. One second without input clears travel while keeping balance. Voice actions renew input only within their original deadline. After 150 ms without fresh STM32 feedback, Linux pauses new targets and clears travel. The MCU holds the last targets while Bridge and its IMU are healthy. Fresh feedback with torque still enabled restores the current control mode. The MCU disarms if Bridge is unavailable or its IMU sample is older than 500 ms. Linux also disarms on invalid IMU data or total IMU age above 500 ms. App exit, gamepad disconnect and explicit Off unload. Calibration and servo setup have a separate 250 ms MCU host-heartbeat guard and a two-second host UI-heartbeat guard.
@@ -141,7 +141,7 @@ Recovery, evaluated on the 50 Hz clock:
 - Absolute pitch above 55° or absolute roll above 35° for the 0.15 s detection window → get-up model on the detection frame. Twist and head are zero.
 - Tilt below 15° for 1 s → walk, and the web twist/head/mouth commands apply again.
 - Sit/stand uses command `[1, 0, 0]` for sit and `[0, 0, 0]` for stand. Stand lasts 1.2 s with scale 1.1 and leg/head α = 0.2/0.2. The transition preserves the previous action and filter history from sitting.
-- Left/right kick uses scale 1.0 and leg/head α = 0.2/0.2 for 0.4 s. Velocity/head/body commands stay zero. A fall cancels sit/stand or kick and enters recovery.
+- Left/right kick uses scale 1.0 and leg/head α = 0.2/0.2 for 0.6 s. Velocity/head/body commands stay zero. A fall cancels sit/stand or kick and enters recovery.
 - Pick, only from upright walk: command `[cos(2πφ), sin(2πφ), 0]` plus ten zeros, `φ` advances by `dt/4` (a 4 s cycle). The mouth opens to 30° and closes when φ ≥ 0.4.
 
 Ordinary action smoothing uses leg α = 0.35 on `[0:5]` and `[9:14]`, and head α = 0.45 on `[5:9]`. Roller uses leg/head α = 0.4/0.5. `prev_action` stores the raw network output and is cleared on a policy switch. IMU fusion uses source timestamps from the independent MCU IMU task. Gyro smoothing α = 0.5, joint-velocity α = 0.4, and gravity complementary-filter τ = 0.3 s. Accelerometer correction falls off when the norm leaves 1 g by more than about 20%; there is no gyro bias subtraction. QMI axes are mapped once in firmware and the host undoes the reference device mapping before fusion.

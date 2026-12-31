@@ -1247,7 +1247,10 @@ class VoiceMotionTest(unittest.TestCase):
         self.access.start_action(kind='left_kick', session=101)
         self.assertEqual(self.c.twist, [0, 0, 0])
         self.assertIn('ignored', self.c.command(twist=[.1, 0, 0], source='gamepad'))
-        self.advance(.45)
+        self.advance(.59)
+        self.assertEqual(self.c.input_source, 'voice')
+        self.assertIn('ignored', self.c.command(twist=[.1, 0, 0], source='gamepad'))
+        self.advance(.02)
         self.assertEqual(self.c.input_source, 'gamepad')
         self.assertEqual(self.c.twist, [0, 0, 0])
         self.c.command(twist=[.1, 0, 0], source='gamepad')
@@ -1686,16 +1689,19 @@ class VoiceMotionTest(unittest.TestCase):
         timer = SimpleNamespace(monotonic=lambda: self.now)
         with patch.dict(fixture.ns, time=timer), patch('motion_access.time', timer):
             mcp = self.mcp()
+            tools = mcp.handle_message({'id': 0, 'method': 'tools/list'})['result']['tools']
+            descriptions = {tool['name']: tool['description'] for tool in tools}
             for side in ('left', 'right'):
+                self.assertIn('0.6秒', descriptions[f'Duck.{side.title()}Kick'])
                 self.c.rx_time = self.now
                 result = mcp.handle_message({'id': 1, 'method': 'tools/call',
                     'params': {'name': f'Duck.{side.title()}Kick'}})['result']
                 self.assertFalse(result['isError'], result)
-                self.assertEqual(self.access.action['duration_s'], .4)
+                self.assertEqual(self.access.action['duration_s'], fixture.ns['KICK_S'])
                 self.c.step()
                 self.assertEqual(self.c.kick_side, side)
                 self.c.kick_policies[side].infer.assert_called()
-                self.advance(.45)
+                self.advance(fixture.ns['KICK_S'] + .05)
                 self.assertEqual(self.access.action['state'], 'completed')
                 self.assertEqual(self.c.kick_until, 0)
                 self.assertEqual(self.c.mode, 'policy')

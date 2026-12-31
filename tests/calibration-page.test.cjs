@@ -48,6 +48,48 @@ test('IMU progress follows the current sampling window in both languages', async
   assert.equal(state.calls.filter(c=>c.path==='/api/imu-calibration').length,0);
 });
 
+test('IMU two-step flow syncs guide video across step1, tilt, hold, retry and done in both languages', async t => {
+  const {page, state} = await setup(t, {}, s => { s.imuHoldPitch = true; s.imuPitchScale = 1.27; });
+  await imuReady(page);
+  const video = page.locator('#imu-guide-video');
+  assert.equal(await page.locator('#imu-pitch-only, #imu-pitch-skip').count(), 0);
+  assert.equal(await video.getAttribute('src'), 'imu-calibration-guide-zh.mp4');
+  assert.equal(await video.getAttribute('data-sync-mode'), 'preview');
+
+  await page.locator('#imu-start').click();
+  await poll(page, () => document.getElementById('imu-guide-video').dataset.syncMode === 'step1');
+  await poll(page, () => document.getElementById('imu-status').textContent.includes('第 2/2 步'));
+  assert.equal(await video.getAttribute('data-sync-mode'), 'pitch_tilt');
+  assert.equal(await page.locator('#imu-video-figure').evaluate(el => el.classList.contains('cal-imu-step-active')), true);
+
+  // Live pitch_hold phase syncs video to flat hold and shows progress bar
+  state.imuResult.phase = 'pitch_hold';
+  state.imuResult.pitch_deg = 89;
+  state.imuResult.progress = 0.6;
+  await page.locator('#imu-status').filter({hasText:'89°'}).waitFor();
+  assert.equal(await video.getAttribute('data-sync-mode'), 'pitch_hold');
+  assert.equal(await page.locator('#imu-progress').isVisible(), true);
+
+  // If step 2 fails, user always restarts cleanly from Step 1 using the single Calibrate IMU button
+  state.imu = false;
+  state.imuResult = {state:'error', step:2, step1_saved:true, calibrated:true, pitch_calibrated:false,
+    message:'Previous calibration kept. Keep Duck pitching forward without rolling or turning sideways, then try again.'};
+  await page.locator('#imu-status[data-state=error]').filter({hasText:'水平转身'}).waitFor();
+  assert.match(await page.locator('#imu-status').textContent(), /从第 1 步|重新完成两步标定/);
+
+  // Restart full two-step calibration from Step 1 and verify completion syncs video to "done"
+  state.imuHoldPitch = false;
+  await page.locator('#imu-start').click();
+  await page.locator('#imu-status[data-state=saved]').filter({hasText:'×1.27'}).waitFor();
+  assert.equal(await video.getAttribute('data-sync-mode'), 'done');
+
+  // Switching language swaps to the English guide video cleanly
+  await page.locator('#language').click();
+  assert.equal(await video.getAttribute('src'), 'imu-calibration-guide-en.mp4');
+  const imuCalls = state.calls.filter(c => c.path === '/api/imu-calibration').map(c => c.body);
+  assert.deepEqual(imuCalls, [{action:'start', two_step:true}, {action:'start', two_step:true}]);
+});
+
 test('IMU sample errors show the real reason and exit follows a pending start', async t => {
   const {page, state} = await setup(t, {}, state => {
     state.imuResult = {state:'saved', progress:1, calibrated:true};
@@ -93,8 +135,15 @@ test('footer default pose checks feedback, waits for enable and supports compari
   assert.equal(await page.locator('#complete-calibration').isDisabled(),true);
   state.enabled=true;
   await poll(page,()=>document.getElementById('pose-status').textContent.includes('默认姿势已启用'));
-  await page.locator('#finish [data-picture="cal-default-pose.jpg"]').click();
-  assert.equal(await page.locator('#picture-image').getAttribute('src'),'cal-default-pose.jpg');
+  await page.locator('#pose-tilt[data-state="saved"]').filter({hasText:'正常'}).waitFor();
+  state.gravity=[0.0921,-0.0166,-0.9956];
+  await page.locator('#pose-tilt[data-state="saved"]').filter({hasText:'+5.3°'}).waitFor();
+  state.gravity=[0.125,-0.0166,-0.992];
+  await page.locator('#pose-tilt[data-state="warn"]').filter({hasText:'超过 6°'}).waitFor();
+  state.gravity=[0,0,-1];
+  await page.locator('#pose-tilt[data-state="saved"]').waitFor();
+  await page.locator('#finish [data-picture="cal-default-pose-side.jpg"]').click();
+  assert.equal(await page.locator('#picture-image').getAttribute('src'),'cal-default-pose-side.jpg');
   const beats=state.poseBeats;
   await page.waitForTimeout(350);
   assert.ok(state.poseBeats>beats,'enlarging the comparison photo keeps the pose heartbeat active');
@@ -103,7 +152,7 @@ test('footer default pose checks feedback, waits for enable and supports compari
   await batchReady(page);
   assert.equal(state.mode,'calibrate');
   assert.equal(state.enabled,false);
-  await page.getByRole('link',{name:'复查舵机的中位标定'}).click();
+  await page.getByRole('link',{name:'复查舵机中位'}).click();
   assert.equal(new URL(page.url()).hash,'#main-joints-title');
   const zhFaq=page.locator('#finish-faq-link');
   assert.ok(await zhFaq.isVisible());
@@ -141,13 +190,20 @@ test('hiding the page while a default pose request is pending releases after the
 test('control, calibration and servo setup share navigation and content bounds',async t=>{
   const {url,page}=await setup(t);
   const baseline=new Map();
+  const installer='https://tools.xgorobot.com/duck/index.html';
+  await page.route('**/api/version',route=>route.fulfill({json:{version:'0.3.11'}}));
+  await page.route('**/api/version/latest',route=>route.fulfill({json:{latest_version:'0.3.12',update_available:true}}));
   for(const [file,current] of [['index.html','/'],['calibrate.html','/calibrate.html'],['servo.html','/servo.html']]){
     await page.goto(url+'/'+file);
+    await page.locator('[data-update-notice]').waitFor({state:'visible'});
     assert.equal(await page.locator('.nav [aria-current=page]').getAttribute('href'),current);
     assert.equal(await page.locator('#cockpit-link').getAttribute('href'),'http://127.0.0.1/');
     for(const lang of ['zh-CN','en']){
       if(lang==='en')await page.locator('#language').click();
       assert.equal(await page.locator('html').getAttribute('lang'),lang);
+      assert.equal(await page.locator('.nav [data-upgrade-link]').innerText(),lang==='en'?'Update ↗':'版本升级 ↗');
+      assert.equal(await page.locator('.nav [data-upgrade-link]').getAttribute('href'),installer);
+      assert.equal(await page.locator('[data-update-notice]').getAttribute('href'),installer);
       for(const width of [1280,768,390,320]){
         await page.setViewportSize({width,height:900});
         const layout=await page.evaluate(()=>{
@@ -159,7 +215,8 @@ test('control, calibration and servo setup share navigation and content bounds',
           const {x,width}=bounds(document.querySelector('main > section'));
           return {x,width,buttons:buttons.map(el=>[el.textContent,el.getAttribute('href'),bounds(el)])};
         });
-        assert.equal(layout.buttons.length,9);
+        assert.equal(layout.buttons.length,10);
+        if(width===1280)assert.equal(new Set(layout.buttons.map(([,,box])=>box.y)).size,1,'Keep Torque off on the desktop navigation row.');
         for(const [label,,box] of layout.buttons){
           assert.ok(box.x>=layout.x && box.x+box.width<=layout.x+layout.width,label);
         }
@@ -176,28 +233,32 @@ test('four steps, reference pictures, and bilingual narrow layout',async t=>{
   await batchReady(page);
   assert.equal(await page.locator('html').getAttribute('lang'),'zh-CN');
   assert.equal(await page.locator('.nav [aria-current=page]').textContent(),'标定');
-  assert.equal(await page.locator('[data-label=unifiedTitle]').textContent(),'统一标定');
-  assert.deepEqual(await page.locator('section .cal-step').allTextContents(),['01','02','03','04']);
+  assert.equal(await page.locator('[data-label=unifiedTitle]').textContent(),'舵机标定');
+  assert.equal(await page.locator('#cal-tab-quick').getAttribute('aria-selected'),'true');
+  assert.equal(await page.locator('#cal-tab-single').getAttribute('aria-selected'),'false');
+  assert.deepEqual(await page.locator('section:not([hidden]) .cal-step').allTextContents(),['01','02','03','04']);
   assert.equal(await page.locator('#zones,#zonebar,[data-calibration-mode],[data-center]').count(),0);
-  assert.doesNotMatch(await page.locator('main').innerText(),/逐个标定|切换标定方式/);
   await page.evaluate(()=>{for(const image of document.images)image.loading='eager';});
   const images=await page.locator('main section img').evaluateAll(items=>Promise.all(items.map(async image=>{
     await image.decode();
     return [image.getAttribute('src'),image.naturalWidth,image.naturalHeight];
   })));
   assert.deepEqual(images.map(([url])=>url),['cal-unified-1.png','cal-unified-2.png','cal-unified-3.png','cal-unified-4.png',
-    'cal-30-pose.svg','imu-calibration-pose.png','cal-default-pose.jpg']);
+    'cal-30-real-zh.webp','cal-default-pose-front.jpg','cal-default-pose-side.jpg','cal-default-pose-rear.jpg']);
   assert.ok(images.every(([,w,h])=>w>0&&h>0));
+  await poll(page,()=>document.getElementById('imu-guide-video').readyState>=1);
+  const videoDims=await page.locator('#imu-guide-video').evaluate(v=>[v.getAttribute('src'),v.videoWidth,v.videoHeight]);
+  assert.deepEqual(videoDims,['imu-calibration-guide-zh.mp4',540,960]);
   const exits=state.calls.filter(c=>c.path==='/api/cal/exit').length;
   const beats=state.beats;
-  const imuPicture=page.locator('#imu-panel [data-picture="imu-calibration-pose.png"]');
-  assert.equal(await imuPicture.getAttribute('aria-label'),'放大图片 · IMU 摆放参考');
-  await imuPicture.click();
+  const imuVideoBtn=page.locator('#imu-video-button');
+  assert.match(await imuVideoBtn.getAttribute('aria-label'),/放大示范视频/);
+  await imuVideoBtn.click();
   assert.equal(await page.locator('#picture-dialog').evaluate(d=>d.open),true);
-  assert.equal(await page.locator('#picture-image').getAttribute('src'),'imu-calibration-pose.png');
-  await poll(page,()=>document.querySelector('#picture-image').naturalWidth>0);
+  assert.equal(await page.locator('#dialog-video').isVisible(),true);
+  assert.equal(await page.locator('#dialog-video').getAttribute('src'),'imu-calibration-guide-zh.mp4');
   await page.waitForTimeout(350);
-  assert.ok(state.beats>beats,'enlarging a photo must keep the calibration heartbeat alive');
+  assert.ok(state.beats>beats,'enlarging the guide video must keep the calibration heartbeat alive');
   assert.equal(state.calls.filter(c=>c.path==='/api/cal/exit').length,exits);
   await page.keyboard.press('Escape');
   assert.equal(await page.locator('#picture-dialog').evaluate(d=>d.open),false);
@@ -205,8 +266,10 @@ test('four steps, reference pictures, and bilingual narrow layout',async t=>{
   assert.equal(await page.locator('html').getAttribute('lang'),'en');
   assert.equal(await page.locator('#complete-calibration').textContent(),'Calibrate all 15 servos');
   assert.equal(await page.locator('#neck-start').textContent(),'Calibrate ID 30');
+  assert.equal(await page.locator('#neck-photo').getAttribute('src'),'cal-30-real-en.webp');
   assert.equal(await page.locator('#imu-title').textContent(),'IMU calibration');
-  assert.equal(await page.locator('#imu-panel figcaption').textContent(),'IMU placement reference');
+  assert.equal(await page.locator('#imu-guide-video').getAttribute('src'),'imu-calibration-guide-en.mp4');
+  assert.match(await page.locator('#imu-video-caption').textContent(),/Two-step IMU guide/);
   assert.equal(await page.locator('#finish-title').textContent(),'Check the default pose');
   for(const width of [1365,390,320]){
     await page.setViewportSize({width,height:844});
@@ -238,16 +301,18 @@ test('single-servo guide opens on demand with the original references and only c
     const pictures=await panel.locator('img').evaluateAll(async images=>Promise.all(images.map(async img=>{
       await img.decode();return new URL(img.src).pathname;
     })));
-    assert.ok(pictures.includes('/cal-photo-'+group+'.webp'));
-    assert.ok(pictures.includes('/cal-'+id+'-pose.svg'));
-    if(id!==30)assert.ok(pictures.includes('/cal-photo-'+id+'.jpg'));
+    assert.deepEqual(pictures,['/cal-photo-'+group+'.webp','/cal-'+id+'-real-zh.webp']);
   }
   assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
-  await panel.locator('[data-picture="cal-photo-22.jpg"]').click();
+  await panel.locator('[data-picture="cal-22-real-zh.webp"]').click();
   await page.locator('#picture-dialog[open]').waitFor();
   await page.keyboard.press('Escape');
   await page.locator('#language').click();
   assert.equal(await select.inputValue(),'22');
+  const enPictures=await panel.locator('img').evaluateAll(async images=>Promise.all(images.map(async img=>{
+    await img.decode();return new URL(img.src).pathname;
+  })));
+  assert.deepEqual(enPictures,['/cal-photo-legs.webp','/cal-22-real-en.webp']);
   assert.equal(await start.innerText(),'Set center for ID 22');
   assert.equal(state.calls.some(c=>c.path==='/api/cal/center'),false);
   await start.click();
@@ -257,10 +322,44 @@ test('single-servo guide opens on demand with the original references and only c
   assert.equal(await start.isDisabled(),true);
   await panel.locator('#single-unload').click();
   await start.waitFor({state:'visible'});
-  await toggle.click();
+  await page.locator('#cal-tab-quick').click();
   assert.equal(await panel.isHidden(),true);
-  assert.equal(await toggle.getAttribute('aria-expanded'),'false');
+  assert.equal(await page.locator('#cal-tab-quick').getAttribute('aria-selected'),'true');
+  assert.equal(await page.locator('#cal-tab-single').getAttribute('aria-selected'),'false');
   assert.equal(state.calls.some(c=>c.path==='/api/cal/sitting'),false);
+});
+
+test('servo calibration tabs remember single-servo choice across reloads',async t=>{
+  const {page,url}=await setup(t);
+  await batchReady(page);
+  assert.equal(await page.locator('#cal-tab-quick').getAttribute('aria-selected'),'true');
+  assert.deepEqual(await page.locator('section:not([hidden]) .cal-step').allTextContents(),['01','02','03','04']);
+
+  await page.locator('#cal-tab-single').click();
+  await page.locator('#single-id').waitFor();
+  assert.equal(await page.locator('#cal-tab-single').getAttribute('aria-selected'),'true');
+  assert.equal(await page.locator('#unified-panel').isHidden(),true);
+  assert.equal(await page.locator('#neck-panel').isHidden(),true);
+  assert.equal(await page.locator('#finish-single-row').isHidden(),true);
+  assert.deepEqual(await page.locator('section:not([hidden]) .cal-step').allTextContents(),['01','02','03']);
+  assert.match(await page.locator('#single-progress').textContent(),/0 \/ 15/);
+
+  // Reloading should open directly on Precision single-servo mode.
+  await page.reload();
+  await page.locator('#single-id').waitFor();
+  assert.equal(await page.locator('#cal-tab-single').getAttribute('aria-selected'),'true');
+  assert.equal(await page.locator('#unified-panel').isHidden(),true);
+  assert.deepEqual(await page.locator('section:not([hidden]) .cal-step').allTextContents(),['01','02','03']);
+
+  // Switching back to Quick calibration persists across reloads too.
+  await page.locator('#cal-tab-quick').click();
+  await batchReady(page);
+  await page.reload();
+  await batchReady(page);
+  assert.equal(await page.locator('#cal-tab-quick').getAttribute('aria-selected'),'true');
+  assert.equal(await page.locator('#single-panel').isHidden(),true);
+  assert.deepEqual(await page.locator('section:not([hidden]) .cal-step').allTextContents(),['01','02','03','04']);
+  assert.ok(url.startsWith('http://127.0.0.1:'));
 });
 
 test('center 30 then 31 in one calibration session while 30 stays held',async t=>{
@@ -301,8 +400,7 @@ test('opening the single-servo guide keeps the pose active and allows retry afte
   await page.locator('#single-loading').filter({hasText:'加载失败'}).waitFor();
   assert.equal(await page.locator('#single-guide').isHidden(),true);
   state.guideFailure=null;
-  await page.locator('#single-toggle').click();
-  await page.locator('#single-toggle').click();
+  await page.locator('#cal-tab-single').click();
   await page.locator('#single-id').waitFor();
   assert.equal(state.mode,'hold');
   assert.equal(await page.locator('#single-start').isDisabled(),true);

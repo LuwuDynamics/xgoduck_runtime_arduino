@@ -2,6 +2,7 @@
 import math
 import time
 from iot.thing import Thing, Parameter, ValueType
+from controller import KICK_S
 from local_ipc import request
 from motion_access import command_link_ready
 from motion_feedback import feedback_ready, feedback_problem
@@ -71,8 +72,8 @@ class DuckThing(Thing):
         self.add_method('Roulade', '翻滚一次；若处于坐姿会先起立，后续动作等重新站稳，查GetStatus', [], lambda _: self.action(kind='roulade'))
         self.add_method('Sit', '站稳后坐下并保持扭矩，支持默认姿态保持；起立用Stand',
                         [], lambda _: self.action(kind='sit'))
-        self.add_method('LeftKick', '左脚踢球约0.4秒；若处于坐姿会先起立，站稳后踢，查GetStatus', [], lambda _: self.action(kind='left_kick'))
-        self.add_method('RightKick', '右脚踢球约0.4秒；若处于坐姿会先起立，站稳后踢，查GetStatus', [], lambda _: self.action(kind='right_kick'))
+        self.add_method('LeftKick', f'左脚踢球约{KICK_S:g}秒。若处于坐姿会先起立，站稳后踢，查GetStatus', [], lambda _: self.action(kind='left_kick'))
+        self.add_method('RightKick', f'右脚踢球约{KICK_S:g}秒。若处于坐姿会先起立，站稳后踢，查GetStatus', [], lambda _: self.action(kind='right_kick'))
         self.add_method('SetWalkingMode', '选择walk普通脚或roller滚轮脚；roller需用户确认有滚轮。停移动并清队列，不启动舵机；再用Stand/Forward/Move/Turn。行走前后≤0.2、侧移≤0.3、转向≤1；Roller前后≤0.4、转向±0.45，不侧移；坐站/踢腿时不能切换',
                         [p('mode', 'walk 普通脚；roller 滚轮脚', ValueType.STRING)],
                         lambda a: self.action(kind='walking_mode', walking_mode=a['mode'].get_value()))

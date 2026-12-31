@@ -1,13 +1,13 @@
 <!doctype html>
 <html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title data-zh="XGO-Duck 控制台">XGO-Duck</title><link rel="icon" type="image/png" href="/xgo-favicon.png"><link rel="stylesheet" href="style.css?v=vdiag-close">
-<link rel="stylesheet" href="/app-version.css"><script src="/app-version.js" defer></script>
+<title data-zh="XGO-Duck 控制台">XGO-Duck</title><link rel="icon" type="image/png" href="/xgo-favicon.png"><link rel="stylesheet" href="style.css?v=panel-upgrade">
+<link rel="stylesheet" href="/app-version.css?v=upgrade1"><script src="/app-version.js?v=upgrade1" defer></script>
 <link rel="stylesheet" href="hardware-check.css?v=cover-screws">
 <link rel="stylesheet" href="robot-profile.css?v=bd-profile3">
 <main>
 <header class="panel-header">
   <div class="panel-title-row">
-    <div class="panel-brand"><small>ARDUINO UNO Q</small> <span class="app-version" data-app-version hidden></span><h1 id="brand-title">XGO-Duck</h1></div>
+    <div class="panel-brand"><small>ARDUINO UNO Q</small> <span class="app-version" data-app-version hidden></span> <a data-update-notice target="_blank" rel="noopener noreferrer" hidden></a><h1 id="brand-title">XGO-Duck</h1></div>
     <button id="robot-profile-trigger" class="profile-trigger" type="button" aria-haspopup="dialog" aria-controls="robot-profile-dialog" data-profile="duck">
       <img id="robot-profile-thumb" src="/profile-duck.webp" alt="" width="36" height="36">
       <span class="profile-trigger-text"><small id="robot-profile-caption" data-zh="外观与模型">Appearance &amp; models</small><strong id="robot-profile-name">XGO-Duck</strong></span>
@@ -22,6 +22,7 @@
       <a id="cockpit-link" href="/mobile.html" target="_blank" rel="noopener noreferrer" data-zh="语音交互驾驶舱">Cockpit</a>
       <a href="https://github.com/LuwuDynamics/xgoduck_runtime_arduino" target="_blank" rel="noopener noreferrer">GitHub</a>
       <a href="https://wiki.xgorobot.com/xgo/kb/xgo-duck" target="_blank" rel="noopener noreferrer" data-zh="Wiki 文档">Wiki</a>
+      <a data-upgrade-link href="https://tools.xgorobot.com/duck/index.html" target="_blank" rel="noopener noreferrer">Update ↗</a>
       <a href="https://wiki.xgorobot.com/kb/the-xgo-series-robot/duck-troubleshooting?model=duck" data-zh-href="https://wiki.xgorobot.com/xgo/kb/xgo-duck/duck-troubleshooting" target="_blank" rel="noopener noreferrer" data-zh="常见问题">FAQ</a>
     </nav>
     <button id="language" type="button">中文</button>
@@ -224,11 +225,11 @@
   </div>
 </dialog>
 <dialog id="imu-cod-dialog" aria-labelledby="imu-cod-dialog-title" aria-describedby="imu-cod-dialog-desc">
-  <h2 id="imu-cod-dialog-title" data-zh="建议重新标定 IMU（陀螺仪精度升级）">IMU gyroscope calibration recommended</h2>
+  <h2 id="imu-cod-dialog-title" data-zh="建议完成新版 IMU 标定（陀螺仪精度升级）">New two-step IMU calibration recommended</h2>
   <p id="imu-cod-dialog-desc"></p>
   <div class="cod-dialog-actions">
     <button id="imu-cod-later" type="button" data-zh="稍后再说">Later</button>
     <a id="imu-cod-go" class="cod-dialog-primary" href="/calibrate.html#imu-panel" data-zh="立即去标定">Go to IMU Calibration</a>
   </div>
 </dialog>
-<script src="panel-language.js?v=faq-i18n"></script><script src="robot-profile.js?v=bd-profile3"></script><script src="app.js?v=headstand-profile3"></script><script src="hardware-check.js?v=cover-print"></script></html>
+<script src="panel-language.js?v=faq-i18n"></script><script src="robot-profile.js?v=bd-profile3"></script><script src="app.js?v=imu-2step1"></script><script src="hardware-check.js?v=cover-print"></script></html>

@@ -8,6 +8,7 @@
   const actions = [...document.querySelectorAll('[data-motion]')];
   const names = Object.fromEntries(actions.map(button => [button.dataset.motion, button.dataset.i18n]));
   names.torque_off = 'torqueOff';
+  names.headstand_exit = 'actionExitHeadstand';
   const sticks = ['moveStick', 'turnStick'].map(id => {
     const pad = $(id);
     return {pad, knob:pad.querySelector('.stick-knob'), pointer:null, x:0, y:0};
@@ -17,7 +18,7 @@
   const portraitOrientation = window.matchMedia('(orientation: portrait)');
   const rollerSwitch = $('rollerMode');
   let robot = null, gamepadActive = false, sequence = 0, gesture = null, pending = null, notice = null, noticeTimer;
-  let rollerBusy = false, rollerRevision = 0;
+  let rollerBusy = false, motionRevision = 0;
   const deadzone = value => Math.abs(value) <= .15 ? 0 : value;
   const motionRanges = {
     walk:{forward:.2, backward:.2, strafe:.3, yaw:1, keyboard:[.2, .15, .5]},
@@ -59,7 +60,9 @@
   function mode() {
     const exclusive = gamepadActive || robot?.input_source === 'gamepad' || ['calibrate','servo_debug'].includes(robot?.mode);
     const seated = robot?.sitstand?.phase === 'sit';
-    const active = ['pick','roulade','left_kick','right_kick'].find(kind => robot?.[kind]?.active)
+    const preparing = robot?.action_preparation;
+    const active = (preparing?.active && preparing.action === 'headstand' ? 'headstand' : null)
+      || ['headstand','pick','roulade','left_kick','right_kick'].find(kind => robot?.[kind]?.active)
       || (robot?.sitstand?.phase === 'stand' ? 'stand' : null);
     const usable = robot?.control_ready === true && !exclusive && !robot.battery?.low;
     const upright = usable && robot.enabled === true && !robot.fault_hold && robot.recovery?.phase === 'walk';
@@ -70,9 +73,9 @@
     const gravity = robot?.gravity;
     const holdUpright = upright && robot.mode === 'hold' && Array.isArray(gravity) && gravity.length === 3
       && -gravity[2] > Math.cos(standAngle * Math.PI / 180) * Math.hypot(...gravity);
-    const free = !seated && !active;
+    const free = !seated && !active && !preparing?.active;
     return {exclusive, seated, active, usable, ready:free && walkingUpright && angle < (gesture ? fallAngle : standAngle),
-      canSit:free && !robot?.action_preparation?.active && (holdUpright || walkingUpright && angle < standAngle)};
+      canSit:free && (holdUpright || walkingUpright && angle < standAngle)};
   }
 
   function render() {
@@ -90,6 +93,19 @@
     for (const stick of sticks) stick.pad.setAttribute('aria-disabled', String(!state.ready || busy));
     for (const button of actions) {
       const kind = button.dataset.motion;
+      if (kind === 'headstand') {
+        const exit = state.active === 'headstand';
+        // BD may report Duck's fallback model as loaded.
+        const available = robot?.robot_profile?.id === 'duck' && window.DuckProfile?.current !== 'bd'
+          && robot.headstand?.loaded === true;
+        button.hidden = !available && !exit;
+        const label = t(exit ? 'actionExitHeadstand' : 'actionHeadstand');
+        if (button.textContent !== label) button.textContent = label;
+        button.disabled = busy || state.exclusive || (!exit && (!available || !state.ready || roller || !!robot.imu_calibration?.active));
+        button.title = !exit && roller ? t('headstandRoller') : '';
+        button.toggleAttribute('data-active', exit);
+        continue;
+      }
       const headAction = kind.startsWith('head_');
       button.disabled = kind === 'stop' ? !robot || state.exclusive
         : kind === 'stand' || kind === 'default_pose' ? !state.usable || !!state.active || busy || robot?.arming === true || !!robot?.action_preparation?.active
@@ -135,7 +151,7 @@
     const enabled = !robot.roller.enabled;
     release();
     rollerBusy = true;
-    rollerRevision++;
+    motionRevision++;
     showNotice(null);
     try {
       const response = await fetch('/api/roller', {
@@ -148,7 +164,7 @@
       showNotice({key:'rollerSwitchFailed'});
     } finally {
       rollerBusy = false;
-      rollerRevision++;
+      motionRevision++;
       render();
     }
   }
@@ -309,8 +325,14 @@
     pending = request;
     showNotice(null);
     try {
-      await send(kind);
-      if (pending === request) showNotice({kind, snapshot:robot});
+      const result = await send(kind);
+      if (pending !== request) return;
+      if (robot && result.preparing && kind === 'headstand') {
+        // Allow cancelling during preparation, before the next status poll.
+        motionRevision++;
+        robot = {...robot, action_preparation:{active:true, action:'headstand'}};
+      }
+      showNotice({kind, snapshot:robot});
     } catch (error) {
       if (pending === request) showNotice({text:error.message});
     } finally {
@@ -318,6 +340,12 @@
     }
   }
   for (const button of actions) {
+    if (button.dataset.motion === 'headstand') {
+      const exiting = () => mode().active === 'headstand';
+      window.DuckRemoteNotice?.bindButton(button, exiting);
+      button.addEventListener('click', () => action(exiting() ? 'headstand_exit' : 'headstand'));
+      continue;
+    }
     if (button.dataset.motion !== 'stop') window.DuckRemoteNotice?.bindButton(button);
     button.addEventListener('click', () => action(button.dataset.motion));
   }
@@ -330,11 +358,15 @@
   for (const event of ['blur','pagehide']) window.addEventListener(event, release);
   document.addEventListener('visibilitychange', () => {if (document.hidden) release();});
   window.addEventListener('duck-languagechange', render);
+  window.addEventListener('duck-profilechange', render);
+  window.addEventListener('duck-profilesync', render);
   window.DuckMotion = {
-    get revision() {return rollerRevision;},
+    get revision() {return motionRevision;},
     release() {release(); render();},
     update(status, physicalGamepadActive, revision) {
-      if (status && robot && (rollerBusy || revision !== rollerRevision)) status = {...status, roller:robot.roller};
+      if (status && robot && revision !== motionRevision) {
+        status = {...status, roller:robot.roller, headstand:robot.headstand, action_preparation:robot.action_preparation};
+      } else if (status && robot && rollerBusy) status = {...status, roller:robot.roller};
       if (robot && robot.roller?.enabled !== status?.roller?.enabled) release();
       robot = status;
       gamepadActive = physicalGamepadActive;

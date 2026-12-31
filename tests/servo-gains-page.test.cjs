@@ -38,6 +38,7 @@ async function setup(t,viewport={width:1100,height:900},locale='en-US',control=f
     if(url.pathname==='/api/servo/overcurrent-check')return reply({state:'checked',checked_ids:state.servoIds,low_thresholds:state.lowThresholds});
     if(url.pathname==='/api/command')return reply({ok:true});
     if(url.pathname==='/api/version')return reply({version:'0.3.4'});
+    if(url.pathname==='/api/version/latest')return reply({latest_version:'0.3.4',update_available:false});
     if(url.pathname==='/api/servo/enter'){state.mode='servo_debug';return reply({ok:true});}
     if(url.pathname==='/api/servo/exit'){state.mode='shadow';state.testSession=null;return reply({ok:true});}
     if(url.pathname==='/api/servo/test'){
@@ -364,6 +365,27 @@ test('Control checks gains after all 15 are online and reports missing IMU calib
   assert.ok(state.calls.every(call=>call.path!=='/api/imu-calibration'&&call.path!=='/api/servo'));
 });
 
+test('Control prompts for two-step IMU calibration when COD is present but Step 2 pitch scale is missing',async t=>{
+  const {page,state}=await setup(t,{width:1180,height:850},'zh-CN',true);
+  const dialog=page.locator('#imu-cod-dialog'),warning=page.locator('#imu-cod-warning');
+  assert.equal(await dialog.evaluate(d=>d.open),false);
+  assert.equal(await warning.isVisible(),false);
+  state.imuJob={calibrated:true,active:false,state:'idle',cod_needed:false,cod_usid:'1e22498ce1d3',pitch_calibrated:false};
+  await dialog.waitFor();
+  assert.equal(await dialog.evaluate(d=>d.open),true);
+  assert.match(await page.locator('#imu-cod-dialog-desc').innerText(),/两步 IMU 标定.*约 1 秒/);
+  assert.match(await page.locator('#imu-cod-text').innerText(),/缺第 2 步俯仰灵敏度/);
+  await page.locator('#imu-cod-later').click();
+  await dialog.waitFor({state:'hidden'});
+  assert.equal(await warning.isVisible(),true);
+  await page.click('#language');
+  assert.match(await page.locator('#imu-cod-text').innerText(),/Step 2 \(pitch gyroscope sensitivity\)/);
+  assert.equal(await dialog.evaluate(d=>d.open),false);
+  state.imuJob={calibrated:true,active:false,state:'idle',cod_needed:false,cod_usid:'1e22498ce1d3',pitch_calibrated:true};
+  await warning.waitFor({state:'hidden'});
+  assert.equal(await dialog.evaluate(d=>d.open),false);
+});
+
 test('Voltage help opens from the keyboard without sending motion shortcuts',async t=>{
   const {page,state}=await setup(t,{width:390,height:844},'zh-CN',true);
   const help=page.getByRole('button',{name:'电压说明'});
@@ -536,7 +558,10 @@ test('Installation diagram follows the selected housing and clears for an unassi
   for(const id of [14,24,34]){
     await page.locator('#joint-groups [data-id="'+id+'"]').click();
     await image.evaluate(img=>img.decode());
-    assert.equal(await image.getAttribute('src'),`cal-${id}-pose.svg`);
+    const src=new URL(await image.getAttribute('src'),page.url());
+    assert.equal(src.pathname,`/cal-${id}-pose.svg`);
+    const joint=require('../assets/calibrate-joints.json').joints[id];
+    assert.equal(src.searchParams.get('v'),joint.image_version??null);
     assert.match(await image.getAttribute('alt'),new RegExp('ID '+id+' '));
   }
   await select(page,1);
@@ -780,7 +805,7 @@ test('Chinese locale translates navigation, scan progress and runtime readback f
   assert.deepEqual(await page.locator('.gains-readback dt').allTextContents(),['当前舵机 ID','当前编码器值']);
   assert.equal(await page.locator('#read').innerText(),'重新读取');
   assert.equal(await page.locator('html').getAttribute('lang'),'zh-CN');
-  assert.deepEqual(await page.locator('.nav a').allTextContents(),['控制','标定','舵机设置','语音交互驾驶舱','GitHub','Wiki 文档','常见问题']);
+  assert.deepEqual(await page.locator('.nav a').allTextContents(),['控制','标定','舵机设置','语音交互驾驶舱','GitHub','Wiki 文档','版本升级 ↗','常见问题']);
   assert.equal(await restartHint.textContent(),'写入后断电重启，舵机会加载保存的 KP/KD。');
   assert.equal(await page.locator('#scan').textContent(),'扫描所有 ID');
   assert.equal(await page.locator('#scan-progress').getAttribute('aria-label'),'舵机扫描进度');

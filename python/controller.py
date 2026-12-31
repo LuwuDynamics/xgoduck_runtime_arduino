@@ -16,9 +16,12 @@ from recovery import Recovery
 from stall_recovery import StallRecovery
 from proc import SignalFilter
 from heading import HeadingHold
-from standing_imu import (CALIBRATION_PATH, SAMPLE_SECONDS, ImuCorrection, ImuMovementError,
-                          cod_needs_calibration, estimate as estimate_imu, extract_cod,
-                          load as load_imu, save as save_imu, disable as disable_imu)
+from standing_imu import (CALIBRATION_PATH, PITCH_CAL_HOLD_SECONDS, PITCH_CAL_MIN_ANGLE_DEG,
+                          PITCH_CAL_START_SECONDS, PITCH_CAL_UPRIGHT_MAX_DEG, SAMPLE_SECONDS,
+                          ImuCorrection, ImuMovementError, cod_needs_calibration,
+                          estimate as estimate_imu, estimate_pitch_gyro_scale, extract_cod,
+                          extract_gyro_scale, load as load_imu, save as save_imu,
+                          disable as disable_imu, window_calm_stats)
 from rl_core import (ACTION_ALPHA, ACTION_ALPHA_HEAD, ACTION_SCALE, DEFAULT_DEG, MOTOR_IDS, POLICY_IDS,
                      POLICY_INDEX, IMU_BIAS_DEG, MOUTH_INDEX, MOUTH_MAX_DEG, MOUTH_MIN_DEG, ROLLER_LEG_DEFAULT_DEG)
 from wire import *
@@ -76,7 +79,7 @@ SITSTAND_STAND_ACTION_SCALE = 1.0
 SITSTAND_STAND_BURST_S = 0.48
 SITSTAND_STAND_RAMP_S = 0.30
 SITSTAND_KNEE_INDICES = (MOTOR_IDS.index(13), MOTOR_IDS.index(23))
-KICK_S = 0.4
+KICK_S = 0.6
 HEADSTAND_ALPHA = 0.15                # 1:1 parity with Mjlab-Headstand-Flat-XgoDuck training & eval.
 HEADSTAND_ACHIEVE_GZ = 0.45           # Confirmed forward inverted headstand (g_z >= +0.45, g_x >= +0.10).
 HEADSTAND_ACHIEVE_GX = 0.10
@@ -95,6 +98,8 @@ HEADSTAND_UPRIGHT_RETURN_S = 0.50
 CONTROL_PERIOD = 1.0 / 50.0
 IMU_CALIBRATION_SETTLE_S = .5
 IMU_CALIBRATION_MAX_RETRIES = 10
+IMU_PITCH_TIMEOUT_S = 30.0
+IMU_PITCH_PHASES = ('pitch_wait_upright', 'pitch_tilt', 'pitch_hold')
 SITTING_CALIBRATION_RETRIES = 3
 SITTING_CALIBRATION_RETRY_DELAY_S = .35
 SITTING_CALIBRATION_ACK_TIMEOUT_S = 2.5  # 15 writes with 100 ms spacing, plus feedback and settling.
@@ -956,9 +961,14 @@ class Controller:
         record = self._imu_record or {}
         cod_saved = extract_cod(record) if record else None
         cod_needed, cod_reason = cod_needs_calibration(record or None, self._imu_cod_state)
+        gyro_scale = extract_gyro_scale(record) if record else None
+        pitch_meas = record.get('pitch_scale_measurement') if record else None
         status = dict(self._imu_job, calibrated=bool(record), seconds=SAMPLE_SECONDS,
                       method='offset', acc_offset_ms2=record.get('acc_offset_ms2'),
                       gyro_zero_dps=record.get('gyro_zero_dps'),
+                      gyro_scale=gyro_scale,
+                      pitch_calibrated=bool(pitch_meas),
+                      pitch_scale_measurement=pitch_meas,
                       calibrated_at=record.get('calibrated_at'), measurement=record.get('measurement'),
                       cod_supported=bool(self._imu_cod_supported),
                       cod_applied=bool(self._imu_cod_state and self._imu_cod_state.get('cod_applied')),
@@ -967,8 +977,9 @@ class Controller:
                       cod_usid=self._imu_cod_state.get('usid') if self._imu_cod_state else None,
                       cod=cod_saved)
         if status['active']:
-            if self._imu_job.get('phase') == 'cod':
-                status['phase'] = 'cod'
+            phase = self._imu_job.get('phase')
+            if phase in ('cod', *IMU_PITCH_PHASES):
+                status['phase'] = phase
             else:
                 status['phase'] = 'sampling' if status['samples'] else 'settling'
         else:
@@ -981,27 +992,61 @@ class Controller:
             raise ValueError('IMU readings are stale. Check the connection and try again.')
         return fb
 
-    def start_imu_calibration(self):
+    def _prepare_imu_job_locked(self):
+        if self.mode not in ('off', 'shadow', 'hold', 'calibrate'):
+            raise ValueError('Stop motion and hold the board upright and still.')
+        if self.mode == 'calibrate' and (any(self.cal_done) or self.cal_expected_index is not None):
+            raise ValueError('Unload all joints before calibrating the IMU.')
+        if (self.action_preparation or self.pick_active or self._roulade_on(time.monotonic())
+                or self.sitstand_phase != 'idle' or self.kick_until or self.headstand_active):
+            raise ValueError('Wait for the current action to finish before calibrating.')
+        self._imu_calibration_feedback_locked()
+        self.twist, self.head, self.mouth = [0.]*3, [0.]*4, 0.
+        self.generation += 1
+        self._imu_job_token += 1
+        return self._imu_job_token, self.generation
+
+    def start_imu_calibration(self, *, two_step=False):
+        two_step = bool(two_step)
         with self.lock:
             if self._imu_job['active']:
                 return self._imu_status_locked()
-            if self.mode not in ('off', 'shadow', 'hold', 'calibrate'):
-                raise ValueError('Stop motion and hold the board upright and still.')
-            if self.mode == 'calibrate' and (any(self.cal_done) or self.cal_expected_index is not None):
-                raise ValueError('Unload all joints before calibrating the IMU.')
-            if (self.action_preparation or self.pick_active or self._roulade_on(time.monotonic())
-                    or self.sitstand_phase != 'idle' or self.kick_until or self.headstand_active):
-                raise ValueError('Wait for the current action to finish before calibrating.')
-            self._imu_calibration_feedback_locked()
-            self.twist, self.head, self.mouth = [0.]*3, [0.]*4, 0.
-            self.generation += 1
-            self._imu_job_token += 1
-            token = self._imu_job_token
+            token, generation = self._prepare_imu_job_locked()
             self._imu_job = dict(state='sampling', active=True, progress=0., samples=0,
                                  retry=0, max_retries=IMU_CALIBRATION_MAX_RETRIES,
+                                 two_step=two_step, step=1, step1_saved=False,
                                  message='Hold the board still before sampling.')
-            threading.Thread(target=self._sample_imu_calibration, args=(token, self.generation),
+            threading.Thread(target=self._sample_imu_calibration, args=(token, generation, two_step),
                              name='imu-calibration', daemon=True).start()
+            return self._imu_status_locked()
+
+    def start_imu_pitch_calibration(self):
+        with self.lock:
+            if self._imu_job['active']:
+                return self._imu_status_locked()
+            if not self._imu_record:
+                raise ValueError('Complete upright IMU calibration before pitch sensitivity calibration.')
+            token, generation = self._prepare_imu_job_locked()
+            record = dict(self._imu_record)
+            self._imu_job = dict(state='sampling', active=True, phase='pitch_wait_upright',
+                                 progress=0., samples=0, retry=0, max_retries=0,
+                                 two_step=True, step=2, step1_saved=True, pitch_deg=0.0,
+                                 message='Hold Duck upright and still, then lay it flat forward (~90 degrees).')
+            threading.Thread(target=self._run_imu_pitch_only, args=(token, generation, record),
+                             name='imu-pitch-calibration', daemon=True).start()
+            return self._imu_status_locked()
+
+    def skip_imu_pitch_calibration(self):
+        with self.lock:
+            if (self._imu_job['active']
+                    and self._imu_job.get('phase') in IMU_PITCH_PHASES
+                    and self._imu_record):
+                self._imu_job_token += 1
+                self._imu_job.update(
+                    state='saved', active=False, progress=1.0, step=1, step1_saved=True,
+                    pitch_skipped=True,
+                    message='IMU calibrated and saved.',
+                )
             return self._imu_status_locked()
 
     def _check_imu_job_locked(self, token, generation):
@@ -1040,7 +1085,180 @@ class Controller:
                     return rows
         raise ValueError('Calibration cancelled because the app stopped.')
 
-    def _sample_imu_calibration(self, token, generation):
+    def _save_imu_record_locked(self, record):
+        correction = ImuCorrection(record)
+        save_imu(self._imu_path, record)
+        self._imu_record = record
+        self._imu_load_failed = False
+        self.filter.set_correction(correction)
+        self.filtered = None
+        self.recovery.reset()
+        self.policy_needs_reset = True
+        self.generation += 1
+        return self.generation
+
+    def _collect_pitch_tilt_rows(self, token, generation, acc_offset, gyro_zero, seed_rows=None):
+        """Collect continuous IMU frames from upright pose through forward-flat ~90 deg hold."""
+        rows = list(seed_rows) if seed_rows else []
+        acc_cal_buf = [[v + o for v, o in zip(r[1], acc_offset)] for r in rows]
+        gyro_unb_buf = [[g - z for g, z in zip(r[2], gyro_zero)] for r in rows]
+        upright_ref = (0.0, 0.0, -1.0)
+
+        def angle_from_upright(a):
+            n = math.hypot(*a)
+            if n <= 1e-6:
+                return 0.0
+            dot = max(-1.0, min(1.0, (a[0] * upright_ref[0] + a[1] * upright_ref[1] + a[2] * upright_ref[2]) / n))
+            return math.degrees(math.acos(dot))
+
+        has_upright = False
+        if rows and rows[-1][0] - rows[0][0] >= PITCH_CAL_START_SECONDS - 0.04 and len(rows) >= 10:
+            calm0, _, gu0, _, _, _, _ = window_calm_stats(acc_cal_buf, gyro_unb_buf)
+            if calm0 and gu0 is not None and angle_from_upright(gu0) <= PITCH_CAL_UPRIGHT_MAX_DEG:
+                has_upright = True
+
+        with self.lock:
+            self._check_imu_job_locked(token, generation)
+            last_stamp = rows[-1][0] if rows else self._imu_source_time
+            self._imu_job.update(
+                phase='pitch_tilt' if has_upright else 'pitch_wait_upright',
+                step=2, step1_saved=True, progress=0.0, samples=len(rows), pitch_deg=0.0,
+                message=('Step 1 saved. Lay Duck flat forward (~90 degrees) and hold still.'
+                         if has_upright else
+                         'Hold Duck upright and still first, then lay it flat forward (~90 degrees).'),
+            )
+
+        deadline = time.monotonic() + IMU_PITCH_TIMEOUT_S
+        hold_start_stamp = None
+        last_calm_upright_idx = 0 if has_upright else None
+
+        while not self.stop_event.wait(0.005):
+            with self.lock:
+                self._check_imu_job_locked(token, generation)
+                fb = self._imu_calibration_feedback_locked()
+                if time.monotonic() > deadline:
+                    raise ValueError('Pitch sensitivity calibration timed out. Lay Duck flat forward (~90 degrees) and try again.')
+                stamp = self._imu_source_time
+                if stamp < last_stamp:
+                    raise ValueError('The IMU restarted. Try again.')
+                if stamp == last_stamp:
+                    continue
+                if rows and stamp - last_stamp > 0.1:
+                    raise ValueError('IMU readings were interrupted during tilt. Try again.')
+                last_stamp = stamp
+                acc_raw = list(fb.acc)
+                gyro_raw = list(fb.gyro)
+                a_cal = [v + o for v, o in zip(acc_raw, acc_offset)]
+                g_unb = [g - z for g, z in zip(gyro_raw, gyro_zero)]
+                rows.append((stamp, acc_raw, gyro_raw))
+                acc_cal_buf.append(a_cal)
+                gyro_unb_buf.append(g_unb)
+
+                pitch_deg = angle_from_upright(a_cal)
+
+                # Check trailing start-window for upright readiness (and trim idle wait buffer).
+                if pitch_deg <= PITCH_CAL_UPRIGHT_MAX_DEG:
+                    hold_start_stamp = None
+                    w_start = len(rows) - 1
+                    while w_start > 0 and stamp - rows[w_start][0] < PITCH_CAL_START_SECONDS:
+                        w_start -= 1
+                    if stamp - rows[w_start][0] >= PITCH_CAL_START_SECONDS - 0.04 and len(rows) - w_start >= 10:
+                        calm_u, _, gu, _, _, _, _ = window_calm_stats(acc_cal_buf[w_start:], gyro_unb_buf[w_start:])
+                        if calm_u and gu is not None and angle_from_upright(gu) <= PITCH_CAL_UPRIGHT_MAX_DEG:
+                            has_upright = True
+                            last_calm_upright_idx = w_start
+                            if last_calm_upright_idx > 120:
+                                cut = last_calm_upright_idx - 20
+                                del rows[:cut]
+                                del acc_cal_buf[:cut]
+                                del gyro_unb_buf[:cut]
+                                last_calm_upright_idx -= cut
+
+                if not has_upright:
+                    self._imu_job.update(
+                        phase='pitch_wait_upright', progress=0.0, samples=len(rows),
+                        pitch_deg=round(pitch_deg, 1),
+                        message='Hold Duck upright and still first, then lay it flat forward (~90 degrees).',
+                    )
+                    continue
+
+                # Check whether Duck reached the flat pose and is holding still.
+                if pitch_deg >= PITCH_CAL_MIN_ANGLE_DEG:
+                    w_still = len(rows) - 1
+                    while w_still > 0 and stamp - rows[w_still][0] < 0.15:
+                        w_still -= 1
+                    is_still_now = (
+                        len(rows) - w_still >= 8
+                        and window_calm_stats(acc_cal_buf[w_still:], gyro_unb_buf[w_still:])[0]
+                    )
+                    if is_still_now:
+                        if hold_start_stamp is None:
+                            hold_start_stamp = rows[w_still][0]
+                        hold_span = stamp - hold_start_stamp
+                        self._imu_job.update(
+                            phase='pitch_hold',
+                            progress=min(1.0, hold_span / PITCH_CAL_HOLD_SECONDS),
+                            samples=len(rows),
+                            pitch_deg=round(pitch_deg, 1),
+                            message='Flat pose detected. Hold still…',
+                        )
+                        if hold_span >= PITCH_CAL_HOLD_SECONDS:
+                            w_end = len(rows) - 1
+                            while w_end > 0 and stamp - rows[w_end][0] < PITCH_CAL_HOLD_SECONDS - 0.02:
+                                w_end -= 1
+                            if window_calm_stats(acc_cal_buf[w_end:], gyro_unb_buf[w_end:])[0]:
+                                return rows
+                    else:
+                        hold_start_stamp = None
+                        self._imu_job.update(
+                            phase='pitch_tilt', progress=0.0, samples=len(rows),
+                            pitch_deg=round(pitch_deg, 1),
+                            message='Lay Duck flat forward (~90 degrees) and hold still.',
+                        )
+                else:
+                    hold_start_stamp = None
+                    self._imu_job.update(
+                        phase='pitch_tilt', progress=0.0, samples=len(rows),
+                        pitch_deg=round(pitch_deg, 1),
+                        message='Step 1 saved. Lay Duck flat forward (~90 degrees) and hold still.',
+                    )
+        raise ValueError('Calibration cancelled because the app stopped.')
+
+    def _run_pitch_step_and_save(self, token, generation, base_record, seed_rows=None):
+        pitch_rows = self._collect_pitch_tilt_rows(
+            token, generation, base_record['acc_offset_ms2'], base_record['gyro_zero_dps'],
+            seed_rows=seed_rows,
+        )
+        pitch_res = estimate_pitch_gyro_scale(
+            pitch_rows, base_record['acc_offset_ms2'], base_record['gyro_zero_dps'],
+        )
+        updated = dict(base_record)
+        updated['gyro_scale'] = pitch_res['gyro_scale']
+        updated['pitch_scale_measurement'] = pitch_res['measurement']
+        with self.lock:
+            self._check_imu_job_locked(token, generation)
+            self._save_imu_record_locked(updated)
+            self._imu_job.update(
+                state='saved', active=False, progress=1.0, step=2, step1_saved=True,
+                pitch_skipped=False,
+                message='IMU calibrated and saved.',
+            )
+        print(f"[imu-calibration] saved pitch scale: "
+              f"{json.dumps(pitch_res['measurement'], allow_nan=False)}", flush=True)
+
+    def _run_imu_pitch_only(self, token, generation, base_record):
+        try:
+            self._run_pitch_step_and_save(token, generation, base_record, seed_rows=None)
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            with self.lock:
+                if token == self._imu_job_token and self._imu_job['active']:
+                    cancelled = self.stop_event.is_set() or generation != self.generation
+                    prefix = 'Previous calibration kept. ' if self._imu_record else ''
+                    self._imu_job.update(state='cancelled' if cancelled else 'error', active=False,
+                                         step=2, step1_saved=True,
+                                         message=prefix + str(exc))
+
+    def _sample_imu_calibration(self, token, generation, two_step=False):
         retry = 0
         try:
             cod_info = self._run_imu_cod_for_calibration(token, generation)
@@ -1067,23 +1285,27 @@ class Controller:
                         retry += 1
                         self._imu_job.update(retry=retry, samples=0, progress=0.,
                                              message=f'Movement detected. Retrying ({retry}/{IMU_CALIBRATION_MAX_RETRIES}).')
-            correction = ImuCorrection(record)
             with self.lock:
                 self._check_imu_job_locked(token, generation)
-                # A cancelled job must never publish a file or apply its result.
-                save_imu(self._imu_path, record)
-                self._imu_record = record
-                self._imu_load_failed = False
-                self.filter.set_correction(correction)
-                self.filtered = None
-                self.recovery.reset()
-                self.policy_needs_reset = True
-                self.generation += 1
-                self._imu_job.update(state='saved', active=False, progress=1.,
-                                     message='IMU calibrated and saved.')
+                # Always save Step 1 immediately so skipping/cancelling/failing Step 2 never loses it.
+                generation = self._save_imu_record_locked(record)
+                if not two_step:
+                    self._imu_job.update(state='saved', active=False, progress=1.,
+                                         step=1, step1_saved=True,
+                                         message='IMU calibrated and saved.')
+                else:
+                    self._imu_job.update(step=2, step1_saved=True, retry=0, progress=0.)
             print(f"[imu-calibration] saved window {retry + 1}: "
                   f"{json.dumps(record['measurement'], allow_nan=False)}", flush=True)
+            if two_step:
+                # Seed Step 2 with the last ~0.35 s of Step 1's calm upright readings.
+                seed_start = len(rows) - 1
+                while seed_start > 0 and rows[-1][0] - rows[seed_start][0] < 0.35:
+                    seed_start -= 1
+                self._run_pitch_step_and_save(token, generation, record, seed_rows=rows[seed_start:])
         except (OSError, ValueError, TypeError, KeyError) as exc:
+            print(f'[imu-calibration] failed (step={self._imu_job.get("step")} phase={self._imu_job.get("phase")}): {exc}',
+                  flush=True)
             with self.lock:
                 if token == self._imu_job_token and self._imu_job['active']:
                     cancelled = self.stop_event.is_set() or generation != self.generation
@@ -1880,7 +2102,8 @@ class Controller:
             self._check_imu_idle_locked()
             now = time.monotonic()
             pol = getattr(self, 'headstand_policy', None)
-            if not pol or not pol.loaded:
+            # BD may have a fallback Duck policy loaded. It cannot start this action.
+            if getattr(self, 'robot_profile', DEFAULT_PROFILE) != 'duck' or not pol or not pol.loaded:
                 raise ValueError('headstand model not loaded for this robot profile')
             if self.roller_mode:
                 raise ValueError('exit skating mode before headstand')

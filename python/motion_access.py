@@ -6,7 +6,7 @@ from collections import deque
 import threading
 import time
 import uuid
-from controller import ACTION_PREPARE_TIMEOUT_S, BRIDGE_RECOVERY_REASON, ROLLER_YAW_LIMIT, ROULADE_S
+from controller import ACTION_PREPARE_TIMEOUT_S, BRIDGE_RECOVERY_REASON, KICK_S, ROLLER_YAW_LIMIT, ROULADE_S
 from robot_profile import DEFAULT_PROFILE, validate_robot_profile
 from recovery import Recovery
 from speech_mouth import OUTPUT_HZ, SpeechMouthMotion
@@ -213,7 +213,7 @@ class MotionAccess:
             return (MOUTH_ID,) if payload['mouth'] != self.controller.mouth else ()
         if kind == 'pick':
             return SERVO_IDS
-        if kind in ('roulade', 'sit', 'left_kick', 'right_kick'):
+        if kind in ('roulade', 'headstand', 'sit', 'left_kick', 'right_kick'):
             return LEG_IDS + HEAD_IDS + ((MOUTH_ID,) if self.controller.mouth else ())
         ids = LEG_IDS
         if kind == 'stand':
@@ -388,7 +388,7 @@ class MotionAccess:
         if (not isinstance(controller_id, str) or not re.fullmatch(r'[a-f0-9]{24}', controller_id)
                 or type(sequence) is not int or not 0 < sequence < 2**53):
             raise ValueError('Invalid cockpit command sequence.')
-        if kind not in (*COCKPIT_ACTIONS, *COCKPIT_POSES, 'default_pose',
+        if kind not in (*COCKPIT_ACTIONS, *COCKPIT_POSES, 'default_pose', 'headstand', 'headstand_exit',
                         'begin', 'drive', 'release', 'stop', 'torque_off'):
             raise ValueError('Unknown cockpit action.')
         drive = kind in ('begin', 'drive')
@@ -422,9 +422,18 @@ class MotionAccess:
             if (c.input_source == 'gamepad' or self.gamepad and self.gamepad.enabled
                     or c.mode in ('calibrate', 'servo_debug')):
                 raise ValueError('Gamepad, calibration or servo setup owns motion.')
+            headstanding = c.headstand_active or (c.action_preparation or {}).get('name') == 'headstand'
+            # Exiting while inverted must not require standing upright. A delayed
+            # exit is a no-op and must never toggle the robot back into a headstand.
+            if headstanding and kind in ('headstand_exit', 'stop'):
+                self.web_headstand('stop')
+            if kind == 'headstand_exit':
+                return {'ok': True}
             if kind == 'stop':
                 self._stop_motion('stopped in cockpit')
                 return {'ok': True}
+            if headstanding:
+                raise ValueError('鸭子正在执行倒立，请先退出倒立。')
             c._require_battery()
             held = self.cockpit_driver is not None
             if held and self.clock() >= self.cockpit_deadline:
@@ -469,6 +478,8 @@ class MotionAccess:
                     required_ids=self._required_ids(kind, payload), allow_hold=kind == 'sit')
                 if not movement['movement_ready']:
                     raise ValueError(movement['movement_block_reason'])
+            if kind == 'headstand':
+                return dict(self.web_headstand('start'), ok=True)
             if drive:
                 if c.roller_mode:
                     twist = [twist[0], 0., max(-ROLLER_YAW_LIMIT, min(ROLLER_YAW_LIMIT, twist[2]))]
@@ -629,7 +640,7 @@ class MotionAccess:
                 duration = 1.
                 payload.update(head=[0.] * 4, mouth=0.)
             elif kind in ('left_kick', 'right_kick'):
-                duration = .4
+                duration = KICK_S
                 payload.update(head=[0.] * 4, mouth=0.)
             forward_latched = remote and controller_id in self.remote_forward_stopped and payload['twist'][0] > 0
             if remote and not forward_latched:

@@ -1,8 +1,8 @@
 #!/bin/bash
 # Canonical install.sh staged at the root of xgoduck-ai-unoq-full.zip.
 # Usage:
-#   bash install.sh                  # Install and enable SSH / Network Mode (default)
-#   bash install.sh --enable-ssh     # Explicitly enable ssh.service + avahi-daemon.service
+#   bash install.sh                  # Install and try to enable SSH / Network Mode (default)
+#   bash install.sh --enable-ssh     # Try to enable ssh.service + avahi-daemon.service
 #   bash install.sh --disable-ssh    # Disable ssh.service + avahi-daemon.service (production)
 #   bash install.sh --keep-ssh       # Leave existing host SSH state unchanged
 set -euo pipefail
@@ -18,7 +18,7 @@ while [ "$#" -gt 0 ]; do
 Usage: bash install.sh [--enable-ssh | --disable-ssh | --keep-ssh]
 
 Options (or set DUCK_SSH_MODE=enable|disable|keep):
-  --enable-ssh   Enable SSH / Network Mode (ssh.service + avahi-daemon.service) [default]
+  --enable-ssh   Try to enable SSH and mDNS. A failure only warns and installation continues [default]
   --disable-ssh  Disable SSH / Network Mode for locked-down production units
   --keep-ssh     Leave the host's current SSH / Network Mode state unchanged
 USAGE
@@ -149,28 +149,8 @@ print('STM32 upload tools ready.')
 PY
 
 sudo -v
+# Apply the SSH policy once in the support installer, including its nonfatal enable warnings.
 sudo -n env "${apt_env[@]}" DUCK_SSH_MODE="$ssh_mode" bash "$app_root/tools/install-ai-support.sh"
-case "$ssh_mode" in
-    keep)
-        echo 'SSH / Network Mode: left unchanged (keep).'
-        ;;
-    enable)
-        for unit in ssh.service avahi-daemon.service; do
-            if sudo -n systemctl cat "$unit" >/dev/null 2>&1; then
-                sudo -n systemctl enable --now "$unit"
-            fi
-        done
-        echo 'SSH / Network Mode: enabled (ssh.service + avahi-daemon.service).'
-        ;;
-    disable)
-        for unit in ssh.service avahi-daemon.service; do
-            if sudo -n systemctl cat "$unit" >/dev/null 2>&1; then
-                sudo -n systemctl disable --now "$unit"
-            fi
-        done
-        echo 'SSH / Network Mode: disabled (ssh.service + avahi-daemon.service).'
-        ;;
-esac
 sudo -n bash "$app_root/tools/router-2m.sh"
 echo 'Starting XGO Duck AI from local artifacts.'
 time -p arduino-app-cli app start --no-prepare "$app_root"

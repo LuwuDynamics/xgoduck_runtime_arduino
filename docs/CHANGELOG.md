@@ -1,5 +1,23 @@
 # XGO Duck AI 更新记录 / Changelog
 
+## 0.3.12 · 2026-12-31
+
+### 中文
+
+- 更新 XGO-Duck 行走模型，Duck 和 BD 均换用新版左右脚踢球模型，踢球时长调整为 0.6 秒。
+- IMU 标定新增俯仰灵敏度校准和视频引导，**建议升级后重新标定 IMU。**
+- Duck 可选快速标定或精准单舵机标定，新增 15 个舵机实拍图和默认姿势三视图。
+- Duck 驾驶舱新增倒立和退出按钮，驾驶舱和 9527 控制页均可查看新版本并前往升级。
+- 安装时自动补齐缺失的 SSH 主机密钥，SSH 开启失败时提示并继续安装。
+
+### English
+
+- Updated walking for XGO-Duck and both kick models for Duck and BD. Each kick lasts 0.6 seconds.
+- Added pitch sensitivity correction and video guidance to IMU calibration. **Recalibrate the IMU after upgrading.**
+- Duck now offers quick and precision single-servo calibration. Added photos for all 15 servos and three views of the default pose.
+- Duck can enter and exit a headstand from the cockpit. The cockpit and port 9527 control page show update notices and link to the installer.
+- The installer generates SSH host keys when none exist and continues with a warning if SSH cannot start.
+
 ## 0.3.11 · 2026-12-27
 
 ### 中文

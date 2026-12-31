@@ -48,11 +48,11 @@
     if (event.repeat && event.key === 'Enter') event.preventDefault();
   }
 
-  function bindButton(button) {
+  function bindButton(button, isExit) {
     if (!button) return;
     button.addEventListener('keydown', ignoreRepeatedEnter);
     button.addEventListener('click', event => {
-      if (allow()) return;
+      if (isExit?.() || allow()) return;
       event.preventDefault();
       event.stopImmediatePropagation();
     }, true);

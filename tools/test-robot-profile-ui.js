@@ -6,7 +6,22 @@ const { chromium } = require('playwright');
 
 const root = path.join(__dirname, '../assets');
 const version = fs.readFileSync(path.join(root, '../version.txt'), 'utf8').trim();
+const nextVersion = version.replace(/\d+$/, n => String(Number(n) + 1));
+const installer = 'https://tools.xgorobot.com/duck/index.html';
 const shotDir = process.env.DUCK_PROFILE_SHOTS || '';
+
+async function checkUpgrade(page, label, noticeText) {
+  const link = page.locator('[data-upgrade-link]');
+  const notice = page.locator('[data-update-notice]');
+  await notice.waitFor({ state: 'visible' });
+  assert.equal(await notice.innerText(), noticeText + nextVersion + ' ↗');
+  assert.equal(await link.textContent(), label + ' ↗');
+  for (const target of [link, notice]) {
+    assert.equal(await target.getAttribute('href'), installer);
+    assert.equal(await target.getAttribute('target'), '_blank');
+  }
+  assert.equal(await page.locator('[data-app-version]').innerText(), 'v' + version);
+}
 
 const mimeTypes = {
   '.html': 'text/html; charset=utf-8',
@@ -25,6 +40,9 @@ const mimeTypes = {
   const browser = await chromium.launch({ headless: true, channel: 'chrome' });
   try {
     let profile = 'duck';
+    let offline = false;
+    let headstandLoaded = true;
+    let inverted = false;
     let cameraFlip = false;
     const MOTOR_IDS = [10, 11, 12, 13, 14, 20, 21, 22, 23, 24, 30, 31, 32, 33, 34];
     let mode = 'policy';
@@ -59,11 +77,11 @@ const mimeTypes = {
       mcu_calibrating: mcuCalibrating,
       voltage_v: 7.4,
       battery: { voltage_v: 7.4, below_threshold: false, low: false },
-      recovery: { active: mode === 'policy', phase: 'walk', angle_deg: 1.2 },
+      recovery: { active: mode === 'policy', phase: 'walk', angle_deg: inverted ? 175 : 1.2 },
       robot_profile: profilePayload(),
       roller: { enabled: false },
       // Existing boards can load the fallback Duck model even on BD.
-      headstand: { active: false, loaded: true, achieved: false, last_exit: '' },
+      headstand: { active: inverted, loaded: headstandLoaded, achieved: inverted, last_exit: '' },
       heading_hold: { enabled: true },
       deployment: { action_scale: 1.0, action_alpha: 0.35, action_alpha_head: 0.45, gyro_alpha: 0.5, gravity_tau_s: 0.3 },
       imu_calibration: { calibrated: true, active: false },
@@ -128,8 +146,10 @@ const mimeTypes = {
           if (url.pathname === '/api/robot/profile') return route.fulfill({ json: profilePayload() });
           if (url.pathname === '/api/status') return route.fulfill({ json: robotState() });
           if (url.pathname === '/api/version') return route.fulfill({ json: { version } });
+          if (url.pathname === '/api/version/latest') return offline ? route.abort()
+            : route.fulfill({ json: { latest_version: nextVersion, update_available: true } });
           if (url.pathname === '/api/voice/status') return route.fulfill({ json: { state: 'idle', cloud_connected: true, latency: {} } });
-          if (url.pathname === '/api/voice/region') return route.fulfill({ json: { cloud_region: 'cn', custom_endpoint: false, configured: true } });
+          if (url.pathname === '/api/voice/region') return route.fulfill({ json: { cloud_region: 'global', custom_endpoint: false, configured: true } });
           if (url.pathname === '/api/media/status') return route.fulfill({ json: mediaState() });
           if (url.pathname === '/api/gamepad/status') return route.fulfill({ json: { input: { connected: false }, control: { enabled: false }, usb: { available: true, host: true, mode: 'host' } } });
           if (url.pathname === '/api/tof/status') return route.fulfill({ json: { state: 'ranging', fresh: true, center_mm: 500, min_mm: 200, grid_mm: [], avoidance_enabled: false } });
@@ -165,6 +185,12 @@ const mimeTypes = {
     assert.equal(await consolePage.locator('#robot-profile-name').innerText(), 'XGO-Duck');
     assert.equal(await consolePage.locator('#mode-profile-pill').innerText(), 'XGO-Duck');
     await consolePage.locator('#headstand').waitFor({ state: 'visible' });
+    await checkUpgrade(consolePage, '版本升级', '发现新版本 v');
+    assert.equal(await consolePage.locator('.nav [data-upgrade-link]').isVisible(), true);
+    if (shotDir) {
+      fs.mkdirSync(shotDir, { recursive: true });
+      await consolePage.screenshot({ path: path.join(shotDir, 'console-update.png') });
+    }
 
     // Open profile modal and verify both images load
     await consolePage.locator('#robot-profile-trigger').click();
@@ -202,10 +228,18 @@ const mimeTypes = {
 
     // Toggle English on console -> keeps XGO-BD brand
     await consolePage.locator('#language').click();
+    await checkUpgrade(consolePage, 'Update', 'Update available · v');
     assert.equal(await consolePage.locator('#brand-title').innerText(), 'XGO-BD');
     assert.equal(await consolePage.title(), 'XGO-BD');
     assert.equal(await consolePage.locator('#headstand').isVisible(), false);
+    offline = true;
+    const failedCheck = consolePage.waitForEvent('requestfailed', req => req.url().endsWith('/api/version/latest'));
     await consolePage.reload();
+    await failedCheck;
+    offline = false;
+    assert.equal(await consolePage.locator('[data-update-notice]').isHidden(), true);
+    assert.equal(await consolePage.locator('[data-upgrade-link]').getAttribute('href'), installer);
+    assert.equal(await consolePage.locator('[data-app-version]').innerText(), 'v' + version);
     await consolePage.waitForFunction(() => document.getElementById('brand-title').textContent === 'XGO-BD'
       && document.getElementById('rx').textContent.includes('99.9'));
     assert.equal(await consolePage.locator('#headstand').isVisible(), false);
@@ -224,6 +258,10 @@ const mimeTypes = {
     assert.equal(await cockpitPage.locator('#profileChipValue').innerText(), 'XGO-BD');
     await cockpitPage.waitForFunction(() => document.getElementById('flipCamera').getAttribute('aria-checked') === 'true');
     assert.equal(await cockpitPage.locator('#flipCamera').innerText(), '画面已翻转');
+    const headstand = cockpitPage.locator('[data-motion=headstand]');
+    assert.equal(await headstand.isHidden(), true);
+    assert.equal(await headstand.isDisabled(), true);
+    await checkUpgrade(cockpitPage, '版本升级 · v' + nextVersion, '新版 v');
     if (shotDir) {
       await cockpitPage.screenshot({ path: path.join(shotDir, 'cockpit-bd-desktop.png') });
     }
@@ -242,6 +280,44 @@ const mimeTypes = {
     await cockpitPage.waitForFunction(() => document.getElementById('brandName').textContent === 'XGO-Duck');
     assert.equal(await cockpitPage.title(), 'XGO-Duck 驾驶舱');
     assert.equal(await cockpitPage.locator('#profileChipValue').innerText(), 'XGO-Duck');
+    await cockpitPage.locator('#rprof-close').click();
+    await headstand.waitFor({ state: 'visible' });
+    assert.equal(await headstand.innerText(), '倒立');
+    assert.equal(await headstand.isDisabled(), true, 'Profile switch disarms until the user stands again.');
+    enabled = true;
+    await cockpitPage.locator('[data-motion=headstand]:enabled').waitFor();
+    if (shotDir) await cockpitPage.screenshot({ path: path.join(shotDir, 'cockpit-update.png') });
+    await cockpitPage.locator('#settings').click();
+    await cockpitPage.locator('#quickPanel [data-upgrade-link]').waitFor({ state: 'visible' });
+    if (shotDir) await cockpitPage.screenshot({ path: path.join(shotDir, 'cockpit-settings.png') });
+    await cockpitPage.locator('#closeConfig').click();
+    await cockpitPage.locator('#language').click();
+    await checkUpgrade(cockpitPage, 'Update · v' + nextVersion, 'New v');
+    assert.equal(await headstand.innerText(), 'Headstand');
+    headstandLoaded = false;
+    await headstand.waitFor({ state: 'hidden' });
+    headstandLoaded = true;
+    await headstand.waitFor({ state: 'visible' });
+    // A headstand started from the other page must be stoppable without a first-use dialog.
+    inverted = true;
+    await cockpitPage.getByRole('button', { name: 'Exit headstand', exact: true }).waitFor();
+    await cockpitPage.locator('#language').click();
+    assert.equal(await headstand.innerText(), '退出倒立');
+    const exit = cockpitPage.waitForRequest(req => req.url().endsWith('/api/cockpit/motion'), { timeout: 3000 });
+    await headstand.click();
+    assert.equal((await exit).postDataJSON().kind, 'headstand_exit');
+    inverted = false;
+    await cockpitPage.getByRole('button', { name: '倒立', exact: true }).waitFor();
+    await cockpitPage.setViewportSize({ width: 390, height: 844 });
+    await cockpitPage.locator('#clean').click();
+    await cockpitPage.locator('[data-hud-choice=sticks]').click();
+    await checkUpgrade(cockpitPage, '版本升级 · v' + nextVersion, '新版 v');
+    if (shotDir) await cockpitPage.screenshot({ path: path.join(shotDir, 'cockpit-phone-default.png') });
+    await cockpitPage.locator('#clean').click();
+    await cockpitPage.locator('[data-hud-choice=all]').click();
+    await checkUpgrade(cockpitPage, '版本升级 · v' + nextVersion, '新版 v');
+    if (shotDir) await cockpitPage.screenshot({ path: path.join(shotDir, 'cockpit-phone-update.png') });
+    enabled = false;
     await consolePage.bringToFront();
     await consolePage.locator('#headstand').waitFor({ state: 'visible' });
     assert.equal(cameraFlip, false);
@@ -254,7 +330,7 @@ const mimeTypes = {
     await calPage.waitForFunction(() => !document.getElementById('complete-calibration').disabled);
 
     assert.equal(await calPage.title(), '标定 · XGO-Duck');
-    assert.equal(await calPage.locator('#overview-title').innerText(), '统一标定');
+    assert.equal(await calPage.locator('#overview-title').innerText(), '舵机标定');
     assert.equal(await calPage.locator('#unified-panel').isVisible(), true);
     assert.equal(await calPage.locator('#neck-panel').isVisible(), true);
     assert.equal(await calPage.locator('#single-panel').isHidden(), true);

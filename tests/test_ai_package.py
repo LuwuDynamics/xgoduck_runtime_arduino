@@ -15,6 +15,17 @@ spec.loader.exec_module(packager)
 
 
 class PackageTest(unittest.TestCase):
+    def test_package_includes_calibration_photos_and_videos(self):
+        selected = {p.relative_to(ROOT).as_posix() for p in packager.selected(ROOT)}
+        guide = json.loads((ROOT / 'assets/calibrate-joints.json').read_text())
+        self.assertEqual(len(guide['joints']), 15)
+        for lang in ('zh', 'en'):
+            self.assertIn(f'assets/imu-calibration-guide-{lang}.mp4', selected)
+            for joint in guide['joints'].values():
+                self.assertIn('assets/' + joint['real_image'][lang], selected)
+        for view in ('front', 'side', 'rear'):
+            self.assertIn(f'assets/cal-default-pose-{view}.jpg', selected)
+
     def test_full_installer_reads_cli_output_to_eof(self):
         installer = (ROOT / 'tools/full-bundle-install.sh').read_text()
         start = installer.index('cli_version=$(dpkg-query')

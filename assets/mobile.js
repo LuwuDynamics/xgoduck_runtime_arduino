@@ -20,7 +20,12 @@
   const desktopURL=new URL('/',location.href);desktopURL.port='9527';
   document.querySelectorAll('[data-desktop-link]').forEach(link=>link.href=new URL(link.dataset.desktopLink||'/',desktopURL).href);
   let imuCodBannerDismissed=null;
-  const imuCodKey=imu=>'xgoduck.cockpitImuCodDismissed:'+(imu?.cod_usid||'default')+':'+(imu?.cod_reason||'missing');
+  function imuPrompt(imu){
+    if(!imu?.calibrated||imu.active)return null;
+    if(imu.cod_needed)return imu.cod_reason==='board_changed'?'imuCodBoardChanged':'imuCodMissing';
+    return imu.pitch_calibrated===false?'imuPitchMissing':null;
+  }
+  const imuCodKey=imu=>'xgoduck.cockpitImuCodDismissed:'+(imu?.cod_usid||'default')+':'+imuPrompt(imu);
   const isImuCodDismissed=imu=>{
     const key=imuCodKey(imu);
     if(imuCodBannerDismissed===key)return true;
@@ -80,11 +85,9 @@
     if(codBanner){
       const imu=robot?.imu_calibration;
       const imuReady=!!robot?.imu_ok&&robot.feedback_age_ms!=null&&robot.feedback_age_ms<150;
-      const showCod=imuReady&&!!imu?.calibrated&&!!imu?.cod_needed&&!imu?.active&&!isImuCodDismissed(imu);
-      codBanner.hidden=!showCod;
-      if(showCod){
-        $('imuCodBannerText').textContent=t(imu.cod_reason==='board_changed'?'imuCodBoardChanged':'imuCodMissing');
-      }
+      const prompt=imuReady&&imuPrompt(imu);
+      codBanner.hidden=!prompt||isImuCodDismissed(imu);
+      if(!codBanner.hidden)$('imuCodBannerText').textContent=t(prompt);
     }
     const previewFps=Number.isFinite(cam?.preview_fps_limit)?`≤${cam.preview_fps_limit}`:cam?.fps||0;
     $('videoStats').textContent=cam?.running&&cam.ready?t('cameraLive',{fps:previewFps}):t(cam?.running?'cameraStarting':'cameraOff');
