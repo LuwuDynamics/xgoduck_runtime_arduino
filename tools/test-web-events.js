@@ -13,9 +13,13 @@ let browserTime=0;
 const intervals=[];
 const timeouts=new Map();
 let timerId=0;
+function addListener(target,name,fn){
+  const previous=target[name];
+  target[name]=previous ? (...args)=>{previous(...args);fn(...args);} : fn;
+}
 const context = {document: {hidden: false, documentElement: {}, getElementById: element, querySelectorAll: () => [],
-  addEventListener: (name, fn) => doc[name] = fn},
-  window: {addEventListener: (name, fn) => win[name] = fn},
+  addEventListener: (name, fn) => addListener(doc,name,fn)},
+  window: {addEventListener: (name, fn) => addListener(win,name,fn)},
   fetch: async (path, options) => {const body=JSON.parse(options.body);requests.push({path, body}); return {ok:true, json:async()=>({roller_gliding:!!body.roller_release})};},
   navigator: {sendBeacon: (path, body) => beacons.push({path, body})}, Blob, URL,
   location: {href: 'http://192.0.2.10:9527/'},
@@ -74,32 +78,23 @@ for(const file of ['panel-language.js','app.js'])
   context.showServoAlarms({});
   assert.equal(element('servo-current').hidden, true);
   assert.equal(element('servo-current').open, false);
-  context.showServoProtection({stall_recovery: {phase: 'retreat', servo_ids: [21]}});
-  assert.match(element('servo-protection').textContent, /Returning to the default stance.*ID 21/);
-  const disarmed = {stall_recovery: {phase: 'disarmed'}, enabled: false};
-  const check = (age, enabled=false) => context.showServoProtection({...disarmed, feedback_age_ms:age, enabled});
-  check(300);
-  assert.match(element('servo-protection').textContent, /Awaiting servo feedback/);
-  assert.equal(element('servo-protection').hidden,false);
-  assert.equal(element('servo-release-notice').hidden,true);
-  check(4,true);
-  assert.equal(element('servo-protection').hidden,false);
-  check(4);
-  assert.equal(element('servo-protection').hidden,true);
-  assert.equal(element('servo-release-notice').hidden,false);
-  assert.equal(element('servo-release-notice').textContent,'Servo torque released');
-  const firstTimer=timerId;
-  check(4); check(300);
-  assert.equal(element('servo-protection').hidden,true);
-  assert.equal(timerId,firstTimer);
-  assert.equal(timeouts.get(firstTimer).ms,3000);
-  timeouts.get(firstTimer).fn();
-  check(3);
-  assert.equal(element('servo-release-notice').hidden,true);
-  context.showServoProtection({stall_recovery: {phase: 'monitor'}});
-  check(4);
-  assert.equal(element('servo-release-notice').hidden,false);
-  assert.equal(timerId,firstTimer+1);
+  // The current dashboard groups overcurrent and calibration warnings in the startup panel.
+  vm.runInContext('lowOvercurrent.set(21, 1.2)', context);
+  context.updateStartupChecks({servo_ids:[21]});
+  assert.equal(element('overcurrent-check-warning').hidden, false);
+  assert.match(element('overcurrent-check-text').textContent, /ID 21 .*1.2 A/);
+  context.updateStartupChecks({servo_ids:[]});
+  assert.equal(element('overcurrent-check-warning').hidden, true);
+  const imu={calibrated:true, cod_needed:false, pitch_calibrated:false};
+  assert.equal(context.imuPromptReason(imu), null);
+  vm.runInContext('imuReady=true',context);
+  assert.equal(context.imuPromptReason(imu), 'pitch_missing');
+  assert.equal(context.imuPromptReason({...imu, active:true}), null);
+  assert.equal(context.imuPromptReason({...imu, pitch_calibrated:true}), null);
+  assert.equal(context.imuPromptReason({...imu, cod_needed:true}), 'cod_missing');
+  assert.equal(context.imuPromptReason({...imu, cod_needed:true, cod_reason:'board_changed'}), 'board_changed');
+  vm.runInContext('imuReady=false;lowOvercurrent.clear()',context);
+  assert.deepEqual(requests, []);
   context.document.hidden = true;
   doc.visibilitychange();
   await new Promise(resolve => setImmediate(resolve));

@@ -8,3 +8,24 @@
   vertical-align: middle;
   white-space: nowrap;
 }
+
+[data-update-notice] {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 9px;
+  border: 1px solid #9d7034;
+  border-radius: 999px;
+  background: #352919;
+  color: #ffcf80;
+  text-decoration: none;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  vertical-align: middle;
+}
+[data-update-notice][hidden] {display: none}
+[data-update-notice]:hover {border-color: currentColor}
+.panel-header .nav [data-upgrade-link], .upgrade-settings [data-upgrade-link] {color: #84e3d1}
+.panel-header .nav [data-available], .upgrade-settings [data-available] {color: #ffcf80}
+.upgrade-settings [data-upgrade-link] {display: inline-flex; align-items: center; min-height: 36px; font-size: 15px; font-weight: 600; text-decoration: none}
+.compact-cockpit[data-hud=sticks] [data-update-notice] {order: 3}

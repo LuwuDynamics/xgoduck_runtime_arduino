@@ -12,6 +12,7 @@ async function createMock(port=0) {
     calls:[], saved:new Set(), failCenter:null, statusDown:false, beats:0,
     delayStatus:false, releaseStatus:null, delayCenter:false, releaseCenter:null,
     guideFailure:null, imuOk:true, imuStartError:null, imuSampleError:null,
+    imuHoldPitch:false, imuPitchScale:1.02, gravity:[0,0,-1],
     imuResult:{state:'idle', progress:0, calibrated:false}};
   let imuTimer = null;
   let imuStartedAt = 0;
@@ -31,6 +32,7 @@ async function createMock(port=0) {
         const snapshot = {mode:state.mode, motors:MOTORS, cal_done:[...state.held], raw_mask:state.mask,
           raw_pos:MOTORS.map((_,i)=>state.held[i]?2048:2200+i),
           enabled:state.enabled, imu_ok:state.imuOk, feedback_age_ms:10,
+          gravity:state.gravity,
           mcu_calibrating:state.mode==='calibrate'&&state.mcuCalibrating,
           full_robot_ready:state.mask===32767&&state.imuOk,
           imu_calibration:imuSnapshot(), sitting_calibration:state.sittingCalibration, last_error:''};
@@ -108,6 +110,30 @@ async function createMock(port=0) {
             return json(200, {ok:true, index:i, id:MOTORS[i], hold_pos:2048});
           }
           case '/api/imu-calibration':
+            if (body.action === 'skip_pitch') {
+              clearTimeout(imuTimer);
+              imuTimer = null;
+              state.imu = false;
+              state.imuResult = {...state.imuResult, state:'saved', progress:1, calibrated:true,
+                pitch_calibrated:false, pitch_skipped:true, gyro_scale:[1,1,1]};
+              return json(200, imuSnapshot());
+            }
+            if (body.action === 'start_pitch') {
+              if (state.imu) return json(200, imuSnapshot());
+              if (!state.imuResult.calibrated) return json(400, {detail:'Complete upright IMU calibration before pitch sensitivity calibration.'});
+              state.imu = true;
+              imuStartedAt = Date.now();
+              state.imuResult = {...state.imuResult, state:'sampling', phase:'pitch_tilt', step:2, step1_saved:true, pitch_deg:0, progress:0};
+              if (!state.imuHoldPitch) {
+                imuTimer = setTimeout(() => {
+                  state.imu = false;
+                  imuTimer = null;
+                  state.imuResult = {state:'saved', progress:1, calibrated:true, pitch_calibrated:true,
+                    gyro_scale:[1, state.imuPitchScale, 1]};
+                }, 400);
+              }
+              return json(200, imuSnapshot());
+            }
             if (body.action !== 'start') return json(400, {detail:'unknown IMU calibration action'});
             if (state.imu) return json(200, imuSnapshot());
             if (!['off','shadow','hold','calibrate'].includes(state.mode)) return json(400, {detail:'Stop motion before calibrating.'});
@@ -116,12 +142,24 @@ async function createMock(port=0) {
             if (state.imuStartError) return json(400, {detail:state.imuStartError});
             state.imu = true;
             imuStartedAt = Date.now();
-            state.imuResult = {...state.imuResult, state:'sampling', progress:0};
+            state.imuResult = {...state.imuResult, state:'sampling', phase:'sampling', step:1, progress:0};
             imuTimer = setTimeout(() => {
+              if (state.imuSampleError) {
+                state.imu = false;
+                imuTimer = null;
+                state.imuResult = {...state.imuResult, state:'error', message:'Previous calibration kept. ' + state.imuSampleError};
+                return;
+              }
+              if (body.two_step && state.imuHoldPitch) {
+                imuTimer = null;
+                state.imuResult = {...state.imuResult, state:'sampling', phase:'pitch_tilt', step:2,
+                  step1_saved:true, calibrated:true, pitch_deg:12, progress:0};
+                return;
+              }
               state.imu = false;
               imuTimer = null;
-              state.imuResult = state.imuSampleError
-                ? {...state.imuResult, state:'error', message:'Previous calibration kept. ' + state.imuSampleError}
+              state.imuResult = body.two_step
+                ? {state:'saved', progress:1, calibrated:true, pitch_calibrated:true, gyro_scale:[1, state.imuPitchScale, 1]}
                 : {state:'saved', progress:1, calibrated:true};
             }, 1500);
             return json(200, imuSnapshot());
@@ -142,9 +180,20 @@ async function createMock(port=0) {
       if (!file.startsWith(ASSETS+path.sep)) return json(403, {detail:'outside assets'});
       const mime={'.html':'text/html; charset=utf-8','.js':'text/javascript; charset=utf-8',
         '.css':'text/css; charset=utf-8','.json':'application/json','.svg':'image/svg+xml',
-        '.webp':'image/webp','.png':'image/png','.jpg':'image/jpeg'};
+        '.webp':'image/webp','.png':'image/png','.jpg':'image/jpeg','.mp4':'video/mp4'};
       const data=await fs.readFile(file);
-      res.writeHead(200, {'Content-Type':mime[path.extname(file)]||'application/octet-stream','Cache-Control':'no-store'});
+      const ctype=mime[path.extname(file)]||'application/octet-stream';
+      const range=req.headers.range;
+      if (range && range.startsWith('bytes=')) {
+        const [s,e]=range.slice(6).split('-');
+        const start=Number(s)||0;
+        const end=e?Math.min(Number(e),data.length-1):data.length-1;
+        res.writeHead(206, {'Content-Type':ctype,'Accept-Ranges':'bytes',
+          'Content-Range':`bytes ${start}-${end}/${data.length}`,
+          'Content-Length':end-start+1,'Cache-Control':'no-store'});
+        return res.end(data.subarray(start,end+1));
+      }
+      res.writeHead(200, {'Content-Type':ctype,'Accept-Ranges':'bytes','Content-Length':data.length,'Cache-Control':'no-store'});
       res.end(data);
     } catch (error) {
       if (!res.headersSent) json(error.code==='ENOENT'?404:500, {detail:'mock request failed'});

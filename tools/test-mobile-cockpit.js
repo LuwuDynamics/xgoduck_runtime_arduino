@@ -17,6 +17,7 @@ const pixel=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR
     const usb={available:true,host:true,mode:'host'};
     const battery={voltage_v:7.8,below_threshold:false,low:false};
     const robot={mode:'shadow',enabled:false,feedback_hz:100,control_ready:true,battery,
+      robot_profile:{id:'duck'},headstand:{active:false,loaded:true},
       recovery:{phase:'walk',angle_deg:0},input_source:'web',roller:{enabled:false},inference_hz:50,deployment:{}};
     let gamepadConnected=false,gamepadEnabled=false,gamepadPending=false,gamepadLearning=null,gamepadBindingMessage='',gamepadScanning=false,gamepadBluetoothError='';
     const gamepadBindings={walk:'start',hold:'south',off:'east',pick:null,roulade:null,
@@ -66,6 +67,11 @@ const pixel=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR
           if(url.pathname==='/api/cockpit/motion'){
             assert.equal(request.headers()['x-duck-cockpit'],'1');
             if(body.kind==='stand')Object.assign(robot,{mode:'policy',enabled:false,arming:true,arm_failed:false});
+            if(body.kind==='headstand'){
+              robot.headstand.active=true;
+              return route.fulfill({json:{ok:true,preparing:true}});
+            }
+            if(body.kind==='headstand_exit')robot.headstand.active=false;
             if(body.kind==='torque_off')Object.assign(robot,{mode:'off',enabled:false});
             return route.fulfill({json:{ok:true,roller_gliding:rollerReturning,forward_blocked:blockForward&&body.twist?.[0]>0}});
           }
@@ -111,6 +117,7 @@ const pixel=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR
         }
         if(url.pathname==='/api/status')return route.fulfill({json:robot});
         if(url.pathname==='/api/version')return route.fulfill({json:{version}});
+        if(url.pathname==='/api/version/latest')return route.fulfill({json:{latest_version:version,update_available:false}});
         if(url.pathname==='/api/voice/region')return route.fulfill({json:region});
         if(url.pathname==='/api/voice/status')return route.fulfill({json:{cloud_connected:false}});
         if(url.pathname==='/api/tof/status'){
@@ -177,6 +184,7 @@ const pixel=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR
     const versionBadge=page.locator('[data-app-version]');
     await versionBadge.waitFor({state:'visible'});
     assert.equal(await versionBadge.innerText(),'v'+version);
+    assert.equal(await page.locator('[data-update-notice]').isHidden(),true);
     assert.equal(await page.locator('#moveStick').isVisible(),true);
     assert.equal(await page.locator('#turnStick').isVisible(),true);
     assert.equal(await page.locator('#duckCalls').isHidden(),true);
@@ -184,6 +192,31 @@ const pixel=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR
       assert.equal(await page.locator(selector).isVisible(),true,selector+' must remain visible in portrait.');
     assert.equal(await page.locator('#usbHostQuick[aria-checked="true"]').innerText(),'USB Host：已开启');
     assert.equal(await page.locator('#batteryVoltage').getAttribute('aria-label'),'电压 7.8 V');
+    const imuBanner=page.locator('#imuCodBanner');
+    const imuText=page.locator('#imuCodBannerText');
+    const imu={calibrated:true,cod_needed:true,cod_usid:'test-imu',pitch_calibrated:false};
+    Object.assign(robot,{imu_ok:true,feedback_age_ms:10,imu_calibration:imu});
+    await imuText.filter({hasText:'COD'}).waitFor();
+    await page.locator('#imuCodBannerClose').click();
+    await imuBanner.waitFor({state:'hidden'});
+    imu.cod_needed=false;
+    await imuText.filter({hasText:'第 2 步俯仰灵敏度'}).waitFor();
+    const calibrationUrl=new URL(await page.locator('#imuCodBannerLink').getAttribute('href'),page.url());
+    assert.equal(calibrationUrl.port,'9527');
+    assert.equal(calibrationUrl.pathname+calibrationUrl.hash,'/calibrate.html#imu-panel');
+    imu.active=true;
+    await imuBanner.waitFor({state:'hidden'});
+    imu.active=false;
+    await imuBanner.waitFor({state:'visible'});
+    robot.feedback_age_ms=200;
+    await imuBanner.waitFor({state:'hidden'});
+    robot.feedback_age_ms=10;
+    await imuBanner.waitFor({state:'visible'});
+    await page.locator('#language').click();
+    await imuText.filter({hasText:'pitch sensitivity'}).waitFor();
+    await page.locator('#language').click();
+    imu.pitch_calibrated=true;
+    await imuBanner.waitFor({state:'hidden'});
     assert.equal(await page.locator('#speakerVolume b').innerText(),'音量');
     battery.voltage_v=6.0;
     await page.locator('#batteryVoltage:not(.low-voltage)[aria-label="电压 6.0 V"]').waitFor();
@@ -215,6 +248,10 @@ const pixel=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR
     assert.equal(await page.locator('html').getAttribute('lang'),'zh-CN','Reload follows the system language rather than a previous manual toggle.');
     await page.locator('#language').click();await page.getByRole('button',{name:'Start camera',exact:true}).waitFor();
     await page.locator('#settings').click();await page.getByRole('heading',{name:'Speaker',exact:true}).waitFor();
+    const upgrade=page.locator('#quickPanel [data-upgrade-link]');
+    assert.equal(await upgrade.innerText(),'Update ↗');
+    assert.equal(await upgrade.getAttribute('href'),'https://tools.xgorobot.com/duck/index.html');
+    assert.equal(await page.locator('[data-update-notice]').isHidden(),true);
     assert.equal(await page.getByText('Phone microphone',{exact:true}).count(),0);
     await page.locator('#closeConfig').click();assert.equal(writes.length,0);
 
@@ -468,6 +505,8 @@ const pixel=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR
     assert.equal(await page.locator('#rollerMode').getAttribute('aria-checked'),'true','An older poll must not undo a roller switch.');
     assert.deepEqual(writes.at(-1),{path:'/api/roller',body:{enabled:true}});
     assert.equal(await page.locator('#moveStick.roller-pad').count(),1);
+    const headstand=page.locator('[data-motion=headstand]');
+    assert.equal(await headstand.isDisabled(),true,'Roller mode must lock headstands.');
     assert.equal(await page.locator('#moveStickLabel').textContent(),'Forward / back');
     assert.equal(await page.locator('#keyboardStrafe').isHidden(),true);
     await touch('touchStart',[await stickPoint('#moveStick',.5,.03,1),await stickPoint('#turnStick',.97,.5,2)]);
@@ -529,6 +568,18 @@ const pixel=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR
     Object.assign(robot,{mode:'policy'});
     await page.setViewportSize({width:844,height:390});
     await openActions();
+    await actionsDialog.locator('[data-motion=headstand]:enabled').waitFor();
+    assert.equal(await headstand.innerText(),'Headstand');
+    await headstand.click();
+    await waitMotion(body=>body?.kind==='headstand');
+    await actionsDialog.getByRole('button',{name:'Exit headstand',exact:true}).waitFor();
+    assert.equal(await page.locator('[data-motion=pick]').isDisabled(),true);
+    assert.equal(await page.locator('#moveStick').getAttribute('aria-disabled'),'true');
+    assert.equal(await page.locator('#rollerMode').isDisabled(),true);
+    assert.equal(await page.locator('#torqueOff').isEnabled(),true);
+    await headstand.click();
+    await waitMotion(body=>body?.kind==='headstand_exit');
+    await actionsDialog.getByRole('button',{name:'Headstand',exact:true}).waitFor();
     await page.locator('[data-motion=pick]').click();
     await waitMotion(body=>body?.kind==='pick');
     await closeActions();
@@ -562,7 +613,7 @@ const pixel=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR
         assert.equal(await page.locator('#duckCalls').isVisible(),!compact);
         assert.equal(await page.locator('#openActions').isVisible(),compact);
         const actions=await page.locator('.cockpit-action-rows button:visible').evaluateAll(nodes=>nodes.map(node=>node.getBoundingClientRect().toJSON()));
-        assert.equal(actions.length,compact?5:20);
+        assert.equal(actions.length,compact?5:21);
         if(compact)assert(actions.every(box=>box.top===actions[0].top&&box.bottom===actions[0].bottom),`${language}/${name}: quick actions must share a row`);
         for(const stick of boxes.filter(box=>['moveStick','turnStick'].includes(box.id)))
           for(const action of actions)assert(stick.right<=action.left||stick.left>=action.right||stick.bottom<=action.top||stick.top>=action.bottom,`${language}/${name}: stick overlaps action`);
@@ -609,6 +660,7 @@ const pixel=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR
           assert(box.y>=0&&box.y+box.height<=height+1,`${language}/${name}: ToF dialog off screen`);
           await depthDialog.locator('.dialog-head button').click();
           await openActions();
+          assert.equal(await headstand.innerText(),language==='zh'?'倒立':'Headstand');
           assert.equal(await actionsDialog.locator('[data-duck-sound]').count(),7);
           if(output)await page.screenshot({path:path.join(output,language+'-actions.png')});
           await closeActions();

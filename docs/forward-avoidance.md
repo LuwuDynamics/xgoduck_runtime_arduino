@@ -10,8 +10,8 @@
 | `Duck.Pick` | `xgoduck_pick` | 一次约 4 秒抓取 |
 | `Duck.Roulade` | `xgoduck_roulade` | 一次约 1.9 秒翻滚 |
 | `Duck.Sit`，随后 `Duck.Stand` | `xgoduck_sitstand` | 坐下后继续保持坐姿和扭矩，Stand 执行原坐到站过渡 |
-| `Duck.LeftKick` | `xgoduck_ballkick_left` | 左脚踢球约 0.4 秒后回到平衡 |
-| `Duck.RightKick` | `xgoduck_ballkick_right` | 右脚踢球约 0.4 秒后回到平衡 |
+| `Duck.LeftKick` | `xgoduck_ballkick_left` | 左脚踢球约 0.6 秒后回到平衡 |
+| `Duck.RightKick` | `xgoduck_ballkick_right` | 右脚踢球约 0.6 秒后回到平衡 |
 
 工具接受/排队成功不等于实际姿态或位移已经完成。`Duck.GetStatus` 返回
 `active_model`、`roller`、`sitstand`、踢球状态、当前/排队/最近动作及 `obstacle_avoidance`。

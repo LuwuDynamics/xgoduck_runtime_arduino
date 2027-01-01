@@ -45,6 +45,13 @@ class CalibrationPageTest(unittest.TestCase):
             self.assertEqual(raster[8:12], b'WEBP')
             self.assertGreater(len(raster), 1000)
             self.assertIsNone(svg.find('.//s:script', ns))
+            real = info.get('real_image')
+            self.assertIsInstance(real, dict)
+            for language in ('zh', 'en'):
+                real_data = (ROOT / 'assets' / real[language]).read_bytes()
+                self.assertEqual(real_data[:4], b'RIFF')
+                self.assertEqual(real_data[8:12], b'WEBP')
+                self.assertGreater(len(real_data), 10000)
 
     def test_photos_are_real_webp_files_and_all_guide_assets_are_packaged(self):
         guide = json.loads((ROOT / 'assets/calibrate-joints.json').read_text())

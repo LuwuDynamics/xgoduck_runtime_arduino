@@ -10,7 +10,7 @@ Prepare an Arduino UNO Q running official Debian 13, a carrier board, a USB data
 
 | Model | Appearance | Motion model folder | Default camera orientation | Servo calibration |
 | --- | --- | --- | --- | --- |
-| **XGO-Duck** (default) | Classic duck shell | `python/` | Upright (0°) | Sitting unified calibration + separate ID 30 |
+| **XGO-Duck** (default) | Classic duck shell | `python/` | Upright (0°) | Quick calibration + separate ID 30, or precision single-servo calibration |
 | **XGO-BD** | BD explorer shell | `python/bd_models/` (independent model set) | Backend 180° flip enabled by default | Single-servo calibration for all 15 servos |
 
 <img src="assets/profile-bd.webp" alt="XGO-BD appearance" width="320">
@@ -49,9 +49,9 @@ For the full package, use ModelScope first on mainland China networks and GitHub
 
 ### Full first-install ZIP
 
-Complete UNO Q initial setup and connect over Wi-Fi SSH to the official Debian 13 ARM64 image. Allow at least **2.5 GiB** of free space on the reference system. Verify the ZIP with its checksum, transfer it to UNO Q with SCP and extract it into a new directory on the board. If the servos are wired, support Duck and confirm torque is off. Stop any running Apps, then follow `INSTALL.txt` and run `bash install.sh` as `arduino`. The installer configures the 2 Mbps Bridge, enables SSH / Network Mode by default (pass `--disable-ssh` to disable or `--keep-ssh` to leave unchanged), enables autostart and launches the App. Continue with the checks in step 4. On the reference image, the board can install over the local network once it has the ZIP. Account binding and cloud voice need internet access.
+Complete UNO Q initial setup and connect over Wi-Fi SSH to the official Debian 13 ARM64 image. Allow at least **2.5 GiB** of free space on the reference system. Verify the ZIP with its checksum, transfer it to UNO Q with SCP and extract it into a new directory on the board. If the servos are wired, support Duck and confirm torque is off. Stop any running Apps, then follow `INSTALL.txt` and run `bash install.sh` as `arduino`. The installer configures the 2 Mbps Bridge, enables autostart and launches the App. By default it tries to enable SSH and local network discovery. Pass `--disable-ssh` to disable both or `--keep-ssh` to leave them unchanged. The installer on this branch generates SSH host keys only if none exist. If key generation or service activation fails, it displays a warning and continues. Continue with the checks in step 4. On the reference image, the board can install over the local network once it has the ZIP. Account binding and cloud voice need internet access.
 
-The full package installs the App and its dependencies without reflashing the OS. Its extraction directory is separate from the fixed App destination: `/var/lib/arduino-app-cli/releases/xgoduck-ai-0-3-11-unoq` for 0.3.11. If that destination exists, the installer reuses it only when `.xgoduck-full-install.sha256` exactly matches the SHA-256 of the bundled `.ard`. A separately installed `.ard`, or a repacked file with the same version, may not meet this condition. Keep a verified working installation, or handle its directory and data under an explicit reinstall request before proceeding. Do not fabricate a receipt or overwrite the directory. [Full-package instructions](docs/full-install.txt)
+The full package installs the App and its dependencies without reflashing the OS. Its extraction directory is separate from the fixed App destination: `/var/lib/arduino-app-cli/releases/xgoduck-ai-0-3-12-unoq` for 0.3.12. If that destination exists, the installer reuses it only when `.xgoduck-full-install.sha256` exactly matches the SHA-256 of the bundled `.ard`. A separately installed `.ard`, or a repacked file with the same version, may not meet this condition. Keep a verified working installation, or handle its directory and data under an explicit reinstall request before proceeding. Do not fabricate a receipt or overwrite the directory. [Full-package instructions](docs/full-install.txt)
 
 To retain settings, first save this Duck's persistent data using the update procedure. After the full installer finishes, stop the new App and `xgoduck-ai-hardware.service`, restore the saved settings with their permissions and ownership, then start the hardware service and the new App before verification. [Migration and rollback notes (Chinese)](docs/deployment.md#更新与回退)
 
@@ -297,7 +297,9 @@ Match each servo ID and orientation to the assembly diagrams, then assemble the 
 
 Open the calibration page (`http://<board-ip>:9527/calibrate.html`) and follow the flow for your active model. Check the default pose before taking the first steps. [Calibration and first walk guide](https://wiki.xgorobot.com/kb/the-xgo-series-robot/duck-guide-07?model=duck)
 
-- **XGO-Duck**: Complete `01 Set the servo centers` (sitting unified calibration for all 15 servos) → `02 Calibrate the neck servo (ID 30) separately` → `03 IMU calibration` → `04 Check the default pose`. If an individual joint still looks slightly off, expand **Single-servo calibration** at the bottom to touch it up.
+**We recommend recalibrating the IMU after upgrading.** For both models, follow the [two-step video guide](docs/imu-calibration.md). Hold the robot upright and still. When prompted, tilt it forward about 90° and hold it still until both steps are saved.
+
+- **XGO-Duck** offers **Quick calibration** (all 15 servos in a seated position, then ID 30 separately) or **Precision single-servo** (all 15 individually). Click **Unload all**, calibrate the IMU and check the default pose.
 - **XGO-BD (single-servo calibration)**:
   1. Switch **Appearance & models** in the top-right header to **XGO-BD** first. Because the XGO-BD shell geometry differs from the XGO-Duck sitting calibration pose, `/calibrate.html` automatically hides sitting unified calibration and separate ID 30 calibration, and promotes **01 Single-servo calibration** to the top.
   2. Confirm all servos are unloaded and support XGO-BD, then step through all 15 servos in the selector (recommended order: **Left leg 10–14 → Right leg 20–24 → Head & mouth 30–34**).

@@ -33,6 +33,7 @@ from voice_region import register_voice_region
 from voice_supervisor import VoiceSupervisor
 from local_ipc import JsonServer, request
 from app_paths import DATA, PRIVATE, ROOT
+from app_update import AppUpdates
 from mouth_ipc import MouthReceiver
 from tof_status import ToFMonitor
 from forward_avoidance import ForwardAvoidance
@@ -190,8 +191,14 @@ def imu_filtering(body: dict):
 def imu_calibration(body: dict):
     try:
         action = body.get('action', 'start')
-        if action == 'start': return controller.start_imu_calibration()
-        if action == 'reset': return controller.reset_imu_calibration()
+        if action == 'start':
+            return controller.start_imu_calibration(two_step=bool(body.get('two_step', False)))
+        if action == 'start_pitch':
+            return controller.start_imu_pitch_calibration()
+        if action == 'skip_pitch':
+            return controller.skip_imu_pitch_calibration()
+        if action == 'reset':
+            return controller.reset_imu_calibration()
         raise ValueError('unknown IMU calibration action')
     except (TypeError, ValueError) as exc: raise HTTPException(400, str(exc))
 
@@ -287,8 +294,13 @@ try:
 except (OSError, UnicodeError):
     _APP_VERSION = None
 
+updates = AppUpdates()
+
 async def app_version():
     return _json_response({'version': _APP_VERSION})
+
+async def app_latest():
+    return _json_response(await updates.check(_APP_VERSION))
 
 async def app_status():
     return _json_response(controller.status())
@@ -327,6 +339,7 @@ async def robot_profile_write(request: Request, body: dict):
 
 
 ui.expose_api('GET', '/api/version', app_version)
+ui.expose_api('GET', '/api/version/latest', app_latest)
 ui.expose_api('GET', '/api/status', app_status)
 ui.expose_api('GET', '/api/robot/profile', robot_profile_read)
 ui.expose_api('POST', '/api/robot/profile', robot_profile_write)

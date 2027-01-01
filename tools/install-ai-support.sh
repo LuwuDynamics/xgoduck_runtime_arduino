@@ -2,7 +2,7 @@
 # One-time UNO Q host setup and official default App.
 # Detects the startup USB role. App Lab Run starts the App and uploads the sketch.
 # SSH / Network Mode control:
-#   --enable-ssh  | DUCK_SSH_MODE=enable   (default) Enable ssh.service + avahi-daemon.service
+#   --enable-ssh  | DUCK_SSH_MODE=enable   (default) Try to enable SSH and mDNS
 #   --disable-ssh | DUCK_SSH_MODE=disable  Disable ssh.service + avahi-daemon.service
 #   --keep-ssh    | DUCK_SSH_MODE=keep     Leave current host SSH state unchanged
 set -euo pipefail
@@ -170,12 +170,25 @@ case "$ssh_mode" in
         echo 'SSH / Network Mode: left unchanged (keep).'
         ;;
     enable)
+        # USB installation and Duck startup do not depend on SSH or mDNS.
+        enable_network_unit() {
+            local unit="$1"
+            systemctl cat "$unit" >/dev/null 2>&1 || return 1
+            # Some UNO Q images skip sshd-keygen.service on first use.
+            # Keep the board's identity even if it has only one host key.
+            if [ "$unit" = ssh.service ] && [ -r /etc/ssh ] && [ -x /etc/ssh ] &&
+                    ! compgen -G '/etc/ssh/ssh_host_*_key' >/dev/null; then
+                ssh-keygen -A || return 1
+            fi
+            systemctl enable --now "$unit"
+        }
         for unit in ssh.service avahi-daemon.service; do
-            if systemctl cat "$unit" >/dev/null 2>&1; then
-                systemctl enable --now "$unit"
+            if enable_network_unit "$unit"; then
+                echo "Enabled $unit."
+            else
+                echo "Warning: Could not enable $unit. Continuing Duck installation. Check journalctl -u $unit." >&2
             fi
         done
-        echo 'SSH / Network Mode: enabled (ssh.service + avahi-daemon.service).'
         ;;
     disable)
         for unit in ssh.service avahi-daemon.service; do

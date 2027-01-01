@@ -955,23 +955,39 @@ class BaselineTest(unittest.TestCase):
                     self.assertFalse(self.c.heading.status()['active'])
 
     def test_real_kick_policies_suppress_travel_and_return_to_walking(self):
+        for profile in ('duck', 'bd'):
+            with self.subTest(profile=profile), patch.object(controller, 'load_robot_profile', return_value=profile):
+                self.check_kick_policies(profile)
+
+    def check_kick_policies(self, profile):
+        prefix = 'bd_models/' if profile == 'bd' else ''
         self.make_motion(enabled=True, synchronized_clock=True)
+        self.assertEqual(self.c.robot_profile, profile)
         self.c.set_mode('policy')
         self.c.step()
         for side in ('left', 'right'):
+            name = f'xgoduck_ballkick_{side}.onnx'
+            if profile == 'bd':
+                self.assertEqual(hashlib.sha256((ROOT / 'python' / prefix / name).read_bytes()).digest(),
+                                 hashlib.sha256((ROOT / 'python' / name).read_bytes()).digest())
             self.access.web_action('kick', side)
             self.finish_preparation()
             self.c.command(twist=[.2, 0., 0.])
             self.assertEqual(self.c.twist, [0., 0., 0.])
             self.c.step()
-            self.assertEqual(self.c.status()['active_model'], f'xgoduck_ballkick_{side}.onnx')
+            self.assertEqual(self.c.status()['active_model'], prefix + name)
             kick = self.c.status()[side + '_kick']
+            self.assertEqual(kick['seconds'], .6)
             self.assertEqual((kick['action_alpha'], kick['action_alpha_head'], kick['action_scale']),
                              (0.2, 0.2, 1.0))
-            self.now += .41
+            self.now += .59
             self.feedback()
             self.c.step()
-            self.assertEqual(self.c.status()['active_model'], 'xgoduck_walk.onnx')
+            self.assertEqual(self.c.status()['active_model'], prefix + name)
+            self.now += .02
+            self.feedback()
+            self.c.step()
+            self.assertEqual(self.c.status()['active_model'], prefix + 'xgoduck_walk.onnx')
 
     def test_web_sit_can_follow_voice_motion_without_a_mode_change(self):
         self.make_motion(enabled=True, synchronized_clock=True)
@@ -1015,9 +1031,10 @@ class BaselineTest(unittest.TestCase):
         self.now += .25
         self.feedback()
         self.c.step()
+        self.access.heartbeat(101)
         self.access.tick()
         self.assertEqual(self.access.action['state'], 'running')
-        self.now += .16
+        self.now += controller.KICK_S - .24
         self.feedback()
         self.c.step()
         self.access.tick()

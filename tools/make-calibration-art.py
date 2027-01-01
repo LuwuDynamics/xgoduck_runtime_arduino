@@ -110,11 +110,15 @@ class Robot:
 class Camera:
     """Orthographic camera. az/el in degrees; az 0 looks at the face, +90 sees the Duck's left side."""
 
-    def __init__(self, robot, az=0.0, el=0.0, mirror=False, fill=0.80):
+    def __init__(self, robot, az=0.0, el=0.0, mirror=False, fill=0.80, top_front=False):
         self.w = np.array([math.cos(math.radians(el)) * math.cos(math.radians(az)),
                            math.cos(math.radians(el)) * math.sin(math.radians(az)), math.sin(math.radians(el))])
         if abs(el) > 89:
-            self.r, self.u = np.array([0.0, -1.0, 0.0]), np.array([1.0, 0.0, 0.0])
+            if top_front:
+                # Top-down facing the viewer (front points down): right leg on left, left leg on right.
+                self.r, self.u = np.array([0.0, 1.0, 0.0]), np.array([-1.0, 0.0, 0.0])
+            else:
+                self.r, self.u = np.array([0.0, -1.0, 0.0]), np.array([1.0, 0.0, 0.0])
         else:
             self.r = np.cross([0, 0, 1.0], self.w)
             self.r /= np.linalg.norm(self.r)
@@ -204,8 +208,9 @@ STYLE = """
 .dot{fill:#1f2a37}
 .badge{fill:#1f2a37}
 .badget{fill:#fff;font:700 13px system-ui,sans-serif;text-anchor:middle}
-.tag{fill:#4a5663;font:700 13px system-ui,sans-serif}
-.tagc{fill:#4a5663;font:700 13px system-ui,sans-serif;text-anchor:middle}
+.tag{fill:#4a5663;font:700 13px system-ui,sans-serif;paint-order:stroke;stroke:#eef2f6;stroke-width:4px;stroke-linejoin:round}
+.tagr{fill:#4a5663;font:700 13px system-ui,sans-serif;text-anchor:end;paint-order:stroke;stroke:#eef2f6;stroke-width:4px;stroke-linejoin:round}
+.tagc{fill:#4a5663;font:700 13px system-ui,sans-serif;text-anchor:middle;paint-order:stroke;stroke:#eef2f6;stroke-width:4px;stroke-linejoin:round}
 """
 DEFS = ('<defs><marker id="ah" markerUnits="userSpaceOnUse" markerWidth="15" markerHeight="15" refX="11" refY="7.5" '
         'orient="auto"><path d="M0 0L15 7.5L0 15z" fill="#e2523b"/></marker>'
@@ -262,8 +267,10 @@ class Art:
     def __init__(self, model):
         self.robot = Robot(model)
         self.cams = {'front': Camera(self.robot, 0, 0), 'right': Camera(self.robot, -90, 0),
-                     'left': Camera(self.robot, 90, 0, mirror=True), 'left_profile': Camera(self.robot, 90, 0),
-                     'top': Camera(self.robot, 0, 90, fill=0.66)}
+                     'right_profile': Camera(self.robot, -90, 0),
+                     'left_profile': Camera(self.robot, 90, 0),
+                     'top': Camera(self.robot, 0, 90, fill=0.66),
+                     'top_front': Camera(self.robot, 0, 90, fill=0.66, top_front=True)}
 
     def svg(self, title, base, overlay):
         return (f'<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 {VW} {VH}" '
@@ -293,10 +300,10 @@ class Art:
 # camera, hidden links, ghost angle (degrees), arrow radius (mm), arrow start direction (None = towards the moving part),
 # dashed target lines as world segments in mm. Lines lie in the plane that faces the camera.
 POSE = {
-    10: dict(cam='top', hide=HEAD_PARTS, dim=('trunk_base',) + LEGS['right'], ghost=30, radius=58, start=None,
-             guides=[((-70, 0, 0), (118, 0, 0)), ((-70, 49, 0), (40, 49, 0))]),
-    20: dict(cam='top', hide=HEAD_PARTS, dim=('trunk_base',) + LEGS['left'], ghost=-30, radius=58, start=None,
-             guides=[((-70, 0, 0), (118, 0, 0)), ((-70, -49, 0), (40, -49, 0))]),
+    10: dict(cam='top_front', hide=HEAD_PARTS, dim=('trunk_base',) + LEGS['right'], ghost=30, radius=58, start=None,
+             guides=[((-70, 0, 0), (86, 0, 0)), ((-70, 49, 0), (50, 49, 0))]),
+    20: dict(cam='top_front', hide=HEAD_PARTS, dim=('trunk_base',) + LEGS['left'], ghost=-30, radius=58, start=None,
+             guides=[((-70, 0, 0), (86, 0, 0)), ((-70, -49, 0), (50, -49, 0))]),
     11: dict(cam='front', hide=(), ghost=24, radius=64, start=None,
              guides=[((0, -72, -40.5), (0, 72, -40.5)), ((0, 48.5, -48), (0, 48.5, -134))]),
     21: dict(cam='front', hide=(), ghost=-24, radius=64, start=None,
@@ -304,12 +311,12 @@ POSE = {
     12: dict(cam='left_profile', hide=(), ghost=-25, radius=46, start=None,
              # The upper edge of the fitted hip cover is at z=-27 mm.
              guides=[((-24, 71.5, -27), (26, 71.5, -27)), ((-17.7, 40, -60), (-17.7, 40, -126))]),
-    22: dict(cam='right', hide=(), ghost=30, radius=50, start=None,
+    22: dict(cam='right_profile', hide=(), ghost=30, radius=50, start=None,
              guides=[((-46, -40, -40.5), (40, -40, -40.5)), ((-17.7, -40, -48), (-17.7, -40, -128))]),
-    13: dict(cam='left', hide=(), ghost=-32, radius=46, start=None, guides=[((-17.7, 40, -50), (-17.7, 40, -130))]),
-    23: dict(cam='right', hide=(), ghost=32, radius=46, start=None, guides=[((-17.7, -40, -50), (-17.7, -40, -130))]),
-    14: dict(cam='left', hide=(), ghost=28, radius=40, start=None, guides=[((-50, 50, -128), (30, 50, -128))]),
-    24: dict(cam='right', hide=(), ghost=-28, radius=40, start=None, guides=[((-50, -50, -128), (30, -50, -128))]),
+    13: dict(cam='left_profile', hide=(), ghost=-32, radius=46, start=None, guides=[((-17.7, 40, -50), (-17.7, 40, -130))]),
+    23: dict(cam='right_profile', hide=(), ghost=32, radius=46, start=None, guides=[((-17.7, -40, -50), (-17.7, -40, -130))]),
+    14: dict(cam='left_profile', hide=(), ghost=28, radius=40, start=None, guides=[((-50, 50, -128), (30, 50, -128))]),
+    24: dict(cam='right_profile', hide=(), ghost=-28, radius=40, start=None, guides=[((-50, -50, -128), (30, -50, -128))]),
     30: dict(cam='right', hide=(), ghost=22, radius=64, start=None, guides=[((41, 0, -6), (41, 0, 100))]),
     31: dict(cam='right', hide=(), ghost=24, radius=70, start=None, guides=[((-30, 0, 76), (114, 0, 76))]),
     32: dict(cam='top', hide=(), dim=('trunk_base',) + LEGS['left'] + LEGS['right'], ghost=28, radius=80, start=(1, 0, 0),
@@ -331,9 +338,18 @@ def direction_tag(art, cam_name, cam):
                        for link, text in (('left_ankle', '左 L'), ('right_ankle', '右 R')))
     if cam_name == 'top':
         return f'<text class="tagc" x="{VW / 2}" y="22">前 Front ▲</text>'
+    if cam_name == 'top_front':
+        world = art.robot.fk()
+        lr = ''.join(f'<text class="tagc" x="{cam.uv(world[link][:3, 3])[0]:.1f}" y="{VH - 34}">{text}</text>'
+                     for link, text in (('left_ankle', '左 L'), ('right_ankle', '右 R')))
+        return (f'<text class="tag" x="16" y="25">俯视图 Top view</text>'
+                f'{lr}<text class="tagc" x="{VW / 2}" y="{VH - 12}">前 Front ▼</text>')
     if cam_name == 'left_profile':
         return (f'<text class="tag" x="16" y="25">左侧 Left side</text>'
                 f'<text class="tag" x="16" y="{VH - 12}">◀ 前 Front</text>')
+    if cam_name == 'right_profile':
+        return (f'<text class="tagr" x="{VW - 16}" y="25">右侧 Right side</text>'
+                f'<text class="tagr" x="{VW - 16}" y="{VH - 12}">前 Front ▶</text>')
     return f'<text class="tag" x="{VW - 94}" y="{VH - 12}">前 Front ▶</text>'
 
 

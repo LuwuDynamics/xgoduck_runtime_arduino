@@ -7,7 +7,7 @@
 <link rel="stylesheet" href="mobile-tof.css?v=tof-avoidance">
 <link rel="stylesheet" href="mobile-binding.css?v=20261102-startup1">
 <link rel="stylesheet" href="robot-profile.css?v=bd-profile3">
-<link rel="stylesheet" href="/app-version.css"><script src="/app-version.js" defer></script>
+<link rel="stylesheet" href="/app-version.css?v=upgrade1"><script src="/app-version.js?v=upgrade1" defer></script>
 <link rel="stylesheet" href="remote-control-notice.css">
 </head>
 <body data-hud="all">
@@ -20,6 +20,7 @@
       <span class="duck-mark"><b id="brandMarkLetter">D</b><span>↗</span></span>
       <span><span id="brandName" class="brand-name">XGO-Duck</span><small><span class="brand-caption" data-i18n="cockpit">驾驶舱</span><span class="app-version" data-app-version hidden></span></small></span>
     </a>
+    <a data-update-notice target="_blank" rel="noopener noreferrer" hidden></a>
     <div class="status-row">
       <span id="link" class="chip"><i></i>正在连接</span><span id="videoStats" class="chip optional">摄像头已关闭</span><button id="padLink" class="chip" data-i18n-aria-label="configureGamepad">手柄未连接</button><button id="padControl" class="chip pad-toggle" type="button" role="switch" aria-checked="false" hidden>启用遥控</button>
       <button id="openProfile" class="chip profile-entry" type="button" aria-haspopup="dialog" aria-controls="robot-profile-dialog" data-profile="duck"><span data-i18n="robotAppearance">外观</span><span id="profileChipValue" class="profile-chip-value">XGO-Duck</span></button>
@@ -124,6 +125,7 @@
           <div class="body-actions" role="group" aria-label="动作控制" data-i18n-aria-label="motionActions">
             <button type="button" data-motion="pick" data-i18n="actionPick" disabled>叼东西</button>
             <button type="button" data-motion="roulade" data-i18n="actionRoll" disabled>翻滚</button>
+            <button type="button" data-motion="headstand" data-i18n="actionHeadstand" hidden disabled>倒立</button>
             <button type="button" data-motion="left_kick" data-i18n="actionKickLeft" disabled>左脚踢球</button>
             <button type="button" data-motion="right_kick" data-i18n="actionKickRight" disabled>右脚踢球</button>
           </div>
@@ -257,6 +259,10 @@
         <button id="settingsOpenProfile" type="button" data-i18n="switchAppearance">切换外观</button>
       </div>
     </section>
+    <section class="upgrade-settings">
+      <a data-upgrade-link href="https://tools.xgorobot.com/duck/index.html" target="_blank" rel="noopener noreferrer">版本升级 ↗</a>
+      <p data-i18n="upgradeHint">请在电脑上打开升级页面，用 USB-C 数据线连接 UNO Q。</p>
+    </section>
     <section class="usb-settings"><h3 data-i18n="usbConnection">USB 连接</h3><p data-i18n="usbDescription">使用 USB 摄像头、音频设备或有线手柄时，请开启 Host 模式。</p><button id="usbHost" type="button" role="switch" aria-label="USB Host" aria-checked="false" disabled>USB Host</button><p id="usbStatus" role="status"></p><p data-i18n="usbNotice">请用 Wi-Fi 连接并在小鸭停止运动后切换。切换会中断当前 USB 连接。</p></section>
     <section>
       <h3 data-i18n="speaker">扬声器</h3>
@@ -275,5 +281,5 @@
   </div>
   <div id="framePanel" hidden><p class="frame-hint" id="frameHint"></p><iframe id="settingsFrame" title="小鸭配置" data-i18n-title="configuration" src="about:blank"></iframe></div>
 </dialog>
-<script src="mobile-i18n.js?v=pad-auto1"></script><script src="mobile-fullscreen.js?v=cockpit-portrait"></script><script src="mobile-audio.js?v=20261013-live"></script><script src="mobile-tof.js?v=tof-avoidance"></script><script src="remote-control-notice.js"></script><script src="mobile-motion.js?v=align-9527"></script><script src="mobile-binding.js?v=open-binding1"></script><script src="robot-profile.js?v=bd-profile3"></script><script src="mobile.js?v=pad-auto1"></script><script src="mobile-startup.js?v=20261102-startup1"></script>
+<script src="mobile-i18n.js?v=imu-2step1"></script><script src="mobile-fullscreen.js?v=cockpit-portrait"></script><script src="mobile-audio.js?v=20261013-live"></script><script src="mobile-tof.js?v=tof-avoidance"></script><script src="remote-control-notice.js?v=headstand1"></script><script src="mobile-motion.js?v=headstand1"></script><script src="mobile-binding.js?v=open-binding1"></script><script src="robot-profile.js?v=bd-profile3"></script><script src="mobile.js?v=imu-2step1"></script><script src="mobile-startup.js?v=20261102-startup1"></script>
 </body></html>

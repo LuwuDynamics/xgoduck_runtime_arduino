@@ -10,7 +10,7 @@
 
 全量包包含参考系统缺少的依赖、ARM64 Docker 镜像、Python 环境、STM32 固件及上传工具。脚本会配置 2 Mbps Router、开机自启并启动 App。包传到板上后，安装可在局域网内完成。绑定账号和云端语音需要互联网。`.ard` 和源码 ZIP 导入后按 README 第 4 步配置并启动。
 
-全量包不会重刷系统。它固定安装到 `install.sh` 中的 `app_root`；换解压目录不会改变安装目标。0.3.11 的目标是 `/var/lib/arduino-app-cli/releases/xgoduck-ai-0-3-11-unoq`。已有目标目录只有在 `.xgoduck-full-install.sha256` 与当前包内 `.ard` 的 SHA-256 完全一致时才能复用。单独装过 `.ard` 没有该收据，同版本重新打包也会改变校验值。遇到冲突时保留已验证可用的安装；明确需要重装时，先保存应保留的数据、停止 App 和相关服务，再处理旧目录。不要伪造收据或覆盖原目录。[完整中英文安装说明](full-install.txt)
+全量包不会重刷系统。它固定安装到 `install.sh` 中的 `app_root`；换解压目录不会改变安装目标。0.3.12 的目标是 `/var/lib/arduino-app-cli/releases/xgoduck-ai-0-3-12-unoq`。已有目标目录只有在 `.xgoduck-full-install.sha256` 与当前包内 `.ard` 的 SHA-256 完全一致时才能复用。单独装过 `.ard` 没有该收据，同版本重新打包也会改变校验值。遇到冲突时保留已验证可用的安装；明确需要重装时，先保存应保留的数据、停止 App 和相关服务，再处理旧目录。不要伪造收据或覆盖原目录。[完整中英文安装说明](full-install.txt)
 
 ## 更新与回退
 

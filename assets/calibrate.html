@@ -1,14 +1,14 @@
 <!doctype html>
 <html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Calibration · XGO-Duck</title><link rel="icon" type="image/png" href="/xgo-favicon.png"><link rel="stylesheet" href="style.css?v=panel-nav">
-<link rel="stylesheet" href="calibrate.css?v=bd-single2">
-<link rel="stylesheet" href="/app-version.css"><script src="/app-version.js" defer></script>
+<title>Calibration · XGO-Duck</title><link rel="icon" type="image/png" href="/xgo-favicon.png"><link rel="stylesheet" href="style.css?v=panel-upgrade">
+<link rel="stylesheet" href="calibrate.css?v=real-photos5">
+<link rel="stylesheet" href="/app-version.css?v=upgrade1"><script src="/app-version.js?v=upgrade1" defer></script>
 <link rel="stylesheet" href="hardware-check.css?v=cover-screws">
 <link rel="stylesheet" href="robot-profile.css?v=bd-profile3">
 <main class="page-calibrate">
 <header class="panel-header">
   <div class="panel-title-row">
-    <div class="panel-brand"><small>ARDUINO UNO Q</small> <span class="app-version" data-app-version hidden></span><h1 id="title">Calibration</h1></div>
+    <div class="panel-brand"><small>ARDUINO UNO Q</small> <span class="app-version" data-app-version hidden></span> <a data-update-notice target="_blank" rel="noopener noreferrer" hidden></a><h1 id="title">Calibration</h1></div>
     <button id="robot-profile-trigger" class="profile-trigger" type="button" aria-haspopup="dialog" aria-controls="robot-profile-dialog" data-profile="duck">
       <img id="robot-profile-thumb" src="/profile-duck.webp" alt="" width="36" height="36">
       <span class="profile-trigger-text"><small id="robot-profile-caption" data-zh="外观与模型">Appearance &amp; models</small><strong id="robot-profile-name">XGO-Duck</strong></span>
@@ -23,6 +23,7 @@
       <a id="cockpit-link" href="/mobile.html" target="_blank" rel="noopener noreferrer" data-zh="语音交互驾驶舱">Cockpit</a>
       <a href="https://github.com/LuwuDynamics/xgoduck_runtime_arduino" target="_blank" rel="noopener noreferrer">GitHub</a>
       <a href="https://wiki.xgorobot.com/xgo/kb/xgo-duck" target="_blank" rel="noopener noreferrer" data-zh="Wiki 文档">Wiki</a>
+      <a data-upgrade-link href="https://tools.xgorobot.com/duck/index.html" target="_blank" rel="noopener noreferrer">Update ↗</a>
       <a href="https://wiki.xgorobot.com/kb/the-xgo-series-robot/duck-troubleshooting?model=duck" data-zh-href="https://wiki.xgorobot.com/xgo/kb/xgo-duck/duck-troubleshooting" target="_blank" rel="noopener noreferrer" data-zh="常见问题">FAQ</a>
     </nav>
     <button id="language" type="button">中文</button>
@@ -30,15 +31,23 @@
   </div>
 </header>
 <div class="cal-overview">
-  <h2 id="overview-title" data-label="unifiedTitle">Unified calibration</h2>
-  <p id="overview-sequence" data-label="unifiedSequence">Servo centers → Neck (ID 30) → IMU → Default pose check</p>
+  <h2 id="overview-title" data-label="unifiedTitle">Servo &amp; IMU calibration</h2>
+  <p id="overview-sequence" data-label="unifiedSequence">Quick servo calibration → Neck (ID 30) → IMU → Default pose check</p>
+</div>
+<div id="servo-mode-bar" class="cal-mode-bar">
+  <div id="servo-mode-tabs" class="cal-mode-tabs" role="tablist" aria-label="Servo calibration mode">
+    <button id="cal-tab-quick" class="cal-mode-tab" type="button" role="tab" aria-selected="true" aria-controls="unified-panel" data-servo-tab="quick" data-label="tabQuick">Quick calibration</button>
+    <button id="cal-tab-single" class="cal-mode-tab" type="button" role="tab" aria-selected="false" aria-controls="single-panel" data-servo-tab="single" data-label="tabSingle">Precision single-servo</button>
+  </div>
+  <span class="cal-mode-hint" data-label="tabHint">Choose either method.</span>
 </div>
 <p id="message" role="status">Entering calibration and unloading all servos…</p>
 <section id="unified-panel" class="cal-unified-panel" aria-labelledby="main-joints-title">
   <div class="cal-panel-heading">
     <span class="cal-step" aria-hidden="true">01</span>
-    <h2 id="main-joints-title" data-label="unifiedPose">Set the servo centers</h2>
+    <h2 id="main-joints-title" data-label="unifiedPose">Quick servo calibration</h2>
   </div>
+  <p class="hint cal-quick-tip" data-label="unifiedQuickTip">Tip: If advanced moves like roulade or handstand do not perform well, try Precision single-servo calibration above.</p>
   <div id="unified-photos" class="cal-reference-photos"></div>
   <ol id="unified-steps" class="cal-steps"></ol>
   <p class="warn" data-label="unifiedPoseWarning">Unload the servos before moving the joints by hand. Keep the wires clear of the gaps between the legs and body.</p>
@@ -57,8 +66,8 @@
     <p data-label="neckInstruction">With the servos unloaded, position the neck parallel to the torso as shown. Click Calibrate ID 30, then unload it before calibrating the IMU.</p>
   </div>
   <figure class="cal-side-reference cal-placement-reference">
-    <button type="button" class="cal-enlarge" data-picture="cal-30-pose.svg">
-      <img id="neck-photo" src="cal-30-pose.svg" width="340" height="330" loading="lazy" alt="ID 30 neck calibration pose">
+    <button id="neck-photo-button" type="button" class="cal-enlarge" data-picture="cal-30-real-en.webp">
+      <img id="neck-photo" src="cal-30-real-en.webp" width="960" height="960" loading="lazy" alt="ID 30 neck calibration pose">
     </button>
   </figure>
   <div>
@@ -70,19 +79,19 @@
     <p id="neck-status" role="status" hidden></p>
   </div>
 </section>
-<section class="cal-unified-panel cal-reference-panel" id="imu-panel" aria-labelledby="imu-title">
+<section class="cal-unified-panel cal-reference-panel cal-imu-panel" id="imu-panel" aria-labelledby="imu-title">
   <div>
     <div class="cal-panel-heading">
       <span id="imu-step" class="cal-step" aria-hidden="true">03</span>
       <h2 id="imu-title" data-label="imuTitle">IMU calibration</h2>
     </div>
-    <p data-label="imuInstructions">Unload the servos and support Duck with the board upright, the battery connector pointing up and the board’s bottom edge against a level table. Keep Duck still until calibration finishes.</p>
+    <ol id="imu-steps" class="cal-steps"></ol>
   </div>
-  <figure class="cal-side-reference cal-placement-reference">
-    <button id="imu-photo-button" type="button" class="cal-enlarge" data-picture="imu-calibration-pose.png" aria-label="Enlarge picture · IMU placement reference">
-      <img id="imu-photo" src="imu-calibration-pose.png" width="910" height="1155" loading="lazy" alt="Duck supported with its board upright and the bottom edge against a level table">
+  <figure id="imu-video-figure" class="cal-side-reference cal-imu-video-reference">
+    <button id="imu-video-button" type="button" class="cal-enlarge cal-video-trigger" data-video="imu-calibration-guide" aria-label="Enlarge video · Two-step IMU calibration guide">
+      <video id="imu-guide-video" src="imu-calibration-guide-zh.mp4" poster="imu-calibration-pose.png" width="540" height="960" muted playsinline autoplay loop preload="auto"></video>
     </button>
-    <figcaption data-label="imuPhotoCaption">IMU placement reference</figcaption>
+    <figcaption id="imu-video-caption" data-label="imuVideoCaption">Two-step IMU calibration guide</figcaption>
   </figure>
   <div>
     <div class="cal-action-line">
@@ -93,29 +102,21 @@
     <p id="imu-status" role="status">Waiting for IMU feedback…</p>
   </div>
 </section>
-<section id="finish" class="cal-finish" aria-labelledby="finish-title">
-  <div>
-    <div class="cal-panel-heading">
-      <span id="finish-step" class="cal-step" aria-hidden="true">04</span>
-      <h2 id="finish-title" data-label="finishTitle">Check the default pose</h2>
-    </div>
-    <p data-label="finishText">When calibration is complete, support Duck on a level surface, click Default pose and compare its stance with the photo.</p>
-    <div class="buttons">
-      <button id="pose-start" data-hardware-arm class="cal-primary" type="button" data-label="poseStart" disabled>Default pose</button>
-      <button type="button" data-action="unload" data-label="unloadAll">Unload all</button>
-      <button type="button" data-action="exit" data-label="exit">Exit</button>
-    </div>
-    <p id="pose-status" role="status" hidden></p>
-    <p class="cal-finish-recheck"><span data-label="finishMismatch">If the pose differs from the photo, support Duck and click Unload all.</span> <a id="finish-recheck-link" href="#main-joints-title" data-label="finishRecheckCenters">Recheck the servo centers</a></p>
-    <p class="cal-finish-recheck"><span data-label="finishFaqPrefix">If the centers are correct and the pose is still off, see the</span> <a id="finish-faq-link" href="https://wiki.xgorobot.com/kb/the-xgo-series-robot/duck-troubleshooting?model=duck" target="_blank" rel="noopener noreferrer" data-label="finishFaqLink">FAQ (Wiki) ↗</a><span data-label="finishFaqSuffix"> for troubleshooting.</span></p>
-    <p class="cal-finish-recheck" id="finish-single-row"><span data-label="finishSingle">If the servos are installed correctly and the pose is still off, use the guide below to recalibrate the affected joint.</span> <button id="single-toggle" type="button" aria-expanded="false" aria-controls="single-panel" data-label="singleTitle">Single-servo calibration</button></p>
+<section id="finish" class="cal-unified-panel cal-finish" aria-labelledby="finish-title">
+  <div class="cal-panel-heading">
+    <span id="finish-step" class="cal-step" aria-hidden="true">04</span>
+    <h2 id="finish-title" data-label="finishTitle">Check the default pose</h2>
   </div>
-  <figure class="cal-side-reference cal-finish-reference">
-    <button type="button" class="cal-enlarge" data-picture="cal-default-pose.jpg">
-      <img id="default-pose-photo" src="cal-default-pose.jpg" width="1706" height="1279" loading="lazy" alt="Default pose reference photo">
-    </button>
-    <figcaption data-label="posePhotoCaption">Default pose · roller feet on the left, standard feet on the right</figcaption>
-  </figure>
+  <p data-label="finishText">When calibration is complete, support Duck on a level surface, click Default pose and compare its stance with the front, side, and rear photos below.</p>
+  <div id="default-pose-photos" class="cal-default-photos"></div>
+  <div class="buttons">
+    <button id="pose-start" data-hardware-arm class="cal-primary" type="button" data-label="poseStart" disabled>Default pose</button>
+    <button type="button" data-action="unload" data-label="unloadAll">Unload all</button>
+    <button type="button" data-action="exit" data-label="exit">Exit</button>
+  </div>
+  <p id="pose-status" role="status" hidden></p>
+  <p id="pose-tilt" role="status" hidden></p>
+  <p class="cal-finish-recheck"><span data-label="finishMismatch">Pose looks off? Support the robot, click Unload all, then:</span> <a id="finish-recheck-link" href="#main-joints-title" data-label="finishRecheckCenters">Recheck servo centers</a><span id="finish-single-row"><span class="cal-sep" aria-hidden="true">·</span><button id="single-toggle" type="button" aria-expanded="false" aria-controls="single-panel" data-label="finishSingleLink">Single-servo fine-tune</button></span><span class="cal-sep" aria-hidden="true">·</span><a id="finish-faq-link" href="https://wiki.xgorobot.com/kb/the-xgo-series-robot/duck-troubleshooting?model=duck" target="_blank" rel="noopener noreferrer" data-label="finishFaqLink">FAQ (Wiki) ↗</a></p>
 </section>
 <section id="single-panel" class="cal-unified-panel" aria-labelledby="single-title" hidden>
   <div class="cal-panel-heading">
@@ -135,7 +136,7 @@
     <select id="single-id"></select>
     <div id="single-pictures" class="cal-reference-photos"></div>
     <p id="single-pose"></p>
-    <p class="hint" data-label="singleLegend">Orange marks the joint. Align it with the green dashed line. Red shows a misaligned position.</p>
+    <p id="single-legend" class="hint" data-label="singleLegend">Orange marks the joint. Align it with the green dashed line. Red shows a misaligned position.</p>
     <div class="cal-action-line">
       <button id="single-start" class="cal-primary" type="button" disabled>Set center</button>
       <button id="single-unload" type="button" data-action="unload" data-label="unloadAll">Unload all</button>
@@ -148,10 +149,11 @@
 <dialog id="picture-dialog" class="cal-picture-dialog" aria-label="Calibration picture">
   <button id="picture-close" type="button">Close picture</button>
   <img id="picture-image" alt="">
+  <video id="dialog-video" controls playsinline muted loop preload="auto" hidden></video>
 </dialog>
 <noscript><p>Enable JavaScript to use calibration. / 请启用 JavaScript 后再进行标定。</p></noscript>
 <script src="panel-language.js?v=faq-i18n"></script>
 <script src="robot-profile.js?v=bd-profile3"></script>
-<script src="calibrate.js?v=single-head-bottom1"></script>
+<script src="calibrate.js?v=real-photos6"></script>
 <script src="hardware-check.js?v=cover-print"></script>
 </html>

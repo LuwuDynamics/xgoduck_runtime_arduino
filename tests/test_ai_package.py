@@ -2,6 +2,7 @@ import hashlib
 import importlib.util
 import json
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 import zipfile
@@ -14,6 +15,41 @@ spec.loader.exec_module(packager)
 
 
 class PackageTest(unittest.TestCase):
+    def test_package_includes_calibration_photos_and_videos(self):
+        selected = {p.relative_to(ROOT).as_posix() for p in packager.selected(ROOT)}
+        guide = json.loads((ROOT / 'assets/calibrate-joints.json').read_text())
+        self.assertEqual(len(guide['joints']), 15)
+        for lang in ('zh', 'en'):
+            self.assertIn(f'assets/imu-calibration-guide-{lang}.mp4', selected)
+            for joint in guide['joints'].values():
+                self.assertIn('assets/' + joint['real_image'][lang], selected)
+        for view in ('front', 'side', 'rear'):
+            self.assertIn(f'assets/cal-default-pose-{view}.jpg', selected)
+
+    def test_full_installer_reads_cli_output_to_eof(self):
+        installer = (ROOT / 'tools/full-bundle-install.sh').read_text()
+        start = installer.index('cli_version=$(dpkg-query')
+        end = installer.index('\nimage=$(', start)
+        # A match followed by more than a pipe buffer exposes early reader exits.
+        setup = r'''set -euo pipefail
+dpkg-query() { echo 0.14.1; }
+sudo() { exit 42; }
+arduino-app-cli() {
+    case "$1" in
+        version) echo "daemon version: 0.14.1" ;;
+        app) echo "$capability" ;;
+    esac
+    printf '%1048576s\n' x
+    if [ "$1" = app ]; then return "$help_status"; fi
+}
+capability=$1
+help_status=$2
+'''
+        for flag, status, expected in [('--no-prepare', 0, 0), ('--other', 0, 1), ('--no-prepare', 9, 9)]:
+            with self.subTest(flag=flag, status=status):
+                result = subprocess.run(['bash', '-c', setup + installer[start:end], 'test', flag, str(status)])
+                self.assertEqual(result.returncode, expected)
+
     def test_exclude_local_deployment_and_experiment_files(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

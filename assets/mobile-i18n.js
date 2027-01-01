@@ -26,6 +26,8 @@
       modeShadow:'Inference only', modeOff:'Torque off', modeHold:'Default pose', modePolicy:'Walk', modeCalibrate:'Calibration', modeServo:'Servo setup',
       moveStick:'Move / strafe', moveStickRoller:'Forward / back', turnStick:'Turn in place', motionActions:'Motion actions',
       actionStand:'Stand up', actionSit:'Sit', actionPick:'Pick up', actionRoll:'Roll over', actionKickLeft:'Left kick', actionKickRight:'Right kick', actionStop:'Stop',
+      actionHeadstand:'Headstand', actionExitHeadstand:'Exit headstand', headstandRoller:'Turn off roller mode before a headstand.',
+      upgradeHint:'Open the update page on a computer and connect UNO Q with a USB-C data cable.',
       keyboardControls:'Keyboard shortcuts', keyboardTravel:'Forward / back', keyboardStrafe:'Strafe', keyboardTurn:'Turn', keyboardSpace:'Space', keyboardStop:'Stop',
       actionHeadLeft:'Look left', actionHeadRight:'Look right', actionHeadCenter:'Centre head', actionMouthOpen:'Open beak', actionMouthClose:'Close beak',
       poseRoller:'Switch from Roller to Walk to use the head controls.',
@@ -79,6 +81,7 @@
       tofRpcMissing:'The current firmware has no ToF read interface.',tofReadFailed:'Unable to read ToF. Camera and audio remain available.',tofSensorError:'Sensor offline or read failed. Check its connection.',tofNotConnected:'No ToF detected. Check the Qwiic connection.',tofStaleHint:'No fresh frame. Previous distances have been hidden.',tofNoTarget:'No valid target. Try an object in front of the sensor.',tofConnectionLost:'Connection lost. Waiting to reconnect…',tofWaiting:'Waiting for a real sensor frame…',
       imuCodMissing:'IMU gyroscope calibration (COD) not yet done; recalibrate once to improve rolling stability.',
       imuCodBoardChanged:'New board/IMU detected. Please recalibrate the IMU.',
+      imuPitchMissing:'Step 2 of IMU calibration is missing. Recalibrate the IMU to correct pitch sensitivity.',
       imuCodGo:'Calibrate'
     },
     zh: {
@@ -107,6 +110,8 @@
       modeShadow:'仅推理', modeOff:'舵机卸力', modeHold:'默认姿态', modePolicy:'行走', modeCalibrate:'校准', modeServo:'舵机设置',
       moveStick:'前后 / 侧移', moveStickRoller:'前进 / 后退', turnStick:'原地转向', motionActions:'动作控制',
       actionStand:'站起来', actionSit:'坐下', actionPick:'叼东西', actionRoll:'翻滚', actionKickLeft:'左脚踢球', actionKickRight:'右脚踢球', actionStop:'停止移动',
+      actionHeadstand:'倒立', actionExitHeadstand:'退出倒立', headstandRoller:'请先关闭轮滑模式，再倒立。',
+      upgradeHint:'请在电脑上打开升级页面，用 USB-C 数据线连接 UNO Q。',
       keyboardControls:'键盘快捷键', keyboardTravel:'前进 / 后退', keyboardStrafe:'侧移', keyboardTurn:'转向', keyboardSpace:'空格', keyboardStop:'停止',
       actionHeadLeft:'向左转头', actionHeadRight:'向右转头', actionHeadCenter:'头部回中', actionMouthOpen:'张嘴', actionMouthClose:'闭嘴',
       poseRoller:'转头需要从滚轮模式切换到普通行走模式。',
@@ -160,6 +165,7 @@
       tofRpcMissing:'当前固件未注册 ToF 读取接口。',tofReadFailed:'暂时无法读取 ToF，摄像头和音频可继续使用。',tofSensorError:'传感器离线或读取失败，请检查连接。',tofNotConnected:'未检测到 ToF，请检查 Qwiic 连接。',tofStaleHint:'未收到新帧，已隐藏旧的距离。',tofNoTarget:'无有效测距目标，请将物体放到传感器前方。',tofConnectionLost:'连接已中断，正在等待重连…',tofWaiting:'正在等待传感器的真实数据…',
       imuCodMissing:'IMU 尚未完成新版陀螺仪精度校准（COD），建议重新标定以提升翻滚稳定性。',
       imuCodBoardChanged:'检测到更换了主板或 IMU，请重新标定 IMU。',
+      imuPitchMissing:'IMU 尚未完成第 2 步俯仰灵敏度校准，建议重新标定 IMU。',
       imuCodGo:'去标定'
     }
   };
